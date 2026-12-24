@@ -1,5 +1,7 @@
 # zdock
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25595746.svg)](https://doi.org/10.5281/zenodo.25595746)
+
 Pure-Zig (`0.17.1`) molecular docking suite combining:
 
 1. **Classical AutoDock Vina / smina engine** (`zdock vina`)
