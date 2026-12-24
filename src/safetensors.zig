@@ -212,3 +212,38 @@ pub fn loadNpyF32(allocator: Allocator, path: []const u8) !NpyF32 {
         .data = data,
     };
 }
+
+/// Write a contiguous C-order little-endian float32 NumPy `.npy` v1.0 file.
+pub fn saveNpyF32(allocator: Allocator, path: []const u8, shape: []const usize, data: []const f32) !void {
+    var shape_buf: std.ArrayList(u8) = .empty;
+    defer shape_buf.deinit(allocator);
+    try shape_buf.append(allocator, '(');
+    for (shape, 0..) |d, i| {
+        if (i > 0) try shape_buf.appendSlice(allocator, ", ");
+        try shape_buf.print(allocator, "{d}", .{d});
+    }
+    if (shape.len == 1) try shape_buf.append(allocator, ',');
+    try shape_buf.append(allocator, ')');
+
+    var dict_buf: std.ArrayList(u8) = .empty;
+    defer dict_buf.deinit(allocator);
+    try dict_buf.print(allocator, "{{'descr': '<f4', 'fortran_order': False, 'shape': {s}, }}", .{shape_buf.items});
+    const unpadded = 10 + dict_buf.items.len + 1; // +1 for newline
+    const pad = (64 - (unpadded % 64)) % 64;
+    for (0..pad) |_| try dict_buf.append(allocator, ' ');
+    try dict_buf.append(allocator, '\n');
+
+    var header: [10]u8 = undefined;
+    @memcpy(header[0..6], "\x93NUMPY");
+    header[6] = 1;
+    header[7] = 0;
+    std.mem.writeInt(u16, header[8..10], @intCast(dict_buf.items.len), .little);
+
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const io = threaded.io();
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, &header);
+    try file.writeStreamingAll(io, dict_buf.items);
+    try file.writeStreamingAll(io, std.mem.sliceAsBytes(data));
+}

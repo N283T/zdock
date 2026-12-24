@@ -1,5 +1,6 @@
-//! `zdock`: pure-Zig molecular docking suite combining classical AutoDock Vina / smina
-//! docking and neural `LigandPro/Matcha` 3-stage Riemannian Flow Matching docking.
+//! `zdock`: pure-Zig molecular docking suite combining classical AutoDock Vina / smina,
+//! neural `LigandPro/Matcha` 3-stage Riemannian Flow Matching docking, standalone
+//! ESM2-35M (`facebook/esm2_t12_35M_UR50D`), and GNINA 3D CNN pose/affinity scoring.
 
 pub const pdb_io = @import("pdb_io.zig");
 pub const safetensors = @import("safetensors.zig");
@@ -12,6 +13,8 @@ pub const posebusters = @import("posebusters.zig");
 pub const matcha_feat = @import("matcha_feat.zig");
 pub const metal_matcha = @import("metal_matcha.zig");
 pub const matcha = @import("matcha.zig");
+pub const esm2_t12 = @import("esm2_t12.zig");
+pub const gnina = @import("gnina.zig");
 
 test {
     _ = pdb_io;
@@ -20,4 +23,6 @@ test {
     _ = vina_score;
     _ = grid;
     _ = matcha;
+    _ = esm2_t12;
+    _ = gnina;
 }

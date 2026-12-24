@@ -7,7 +7,7 @@
 //!   - `num_kernel_pos_encoder = 128`
 //!   - Stage 1 & 3: `use_qk_bias = true`; Stage 2: `use_qk_bias = false`
 //!   - Torsion decoder: 2-layer ESM2 Encoder with RoPE (`layer_norm_eps = 1e-5`)
-//!   - Supports Apple Metal GPU acceleration (`MetalContext`) and SIMD CPU execution.
+//!   - Supports GPU-resident single-command-buffer Apple Metal execution and SIMD CPU execution.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -55,6 +55,10 @@ const Linear = struct {
     fn deinit(self: *Linear, alloc: Allocator) void {
         alloc.free(self.weight);
         if (self.bias) |b| alloc.free(b);
+    }
+
+    fn upload(self: *const Linear, mtl: *const metal_mod.MetalContext) ?metal_mod.GpuLinear {
+        return mtl.uploadLinear(self.weight, self.bias, self.in_dim, self.out_dim);
     }
 };
 
@@ -186,6 +190,397 @@ const TorLayer = struct {
     }
 };
 
+// --- GPU-resident weight & scratch structures ---
+
+const GpuDiTBlock = struct {
+    q_proj: metal_mod.GpuLinear,
+    k_proj: metal_mod.GpuLinear,
+    v_proj: metal_mod.GpuLinear,
+    out_proj: metal_mod.GpuLinear,
+    mlp0: metal_mod.GpuLinear,
+    mlp2: metal_mod.GpuLinear,
+    adaln: metal_mod.GpuLinear,
+
+    fn deinit(self: *GpuDiTBlock) void {
+        self.q_proj.deinit();
+        self.k_proj.deinit();
+        self.v_proj.deinit();
+        self.out_proj.deinit();
+        self.mlp0.deinit();
+        self.mlp2.deinit();
+        self.adaln.deinit();
+    }
+};
+
+const GpuDistanceBias = struct {
+    means: metal_mod.GpuBuf,
+    stds: metal_mod.GpuBuf,
+    mul: metal_mod.GpuBuf,
+    bias: metal_mod.GpuBuf,
+    out1: metal_mod.GpuLinear,
+    out2: metal_mod.GpuLinear,
+    vec1: metal_mod.GpuLinear,
+    vec2: metal_mod.GpuLinear,
+
+    fn deinit(self: *GpuDistanceBias) void {
+        self.means.deinit();
+        self.stds.deinit();
+        self.mul.deinit();
+        self.bias.deinit();
+        self.out1.deinit();
+        self.out2.deinit();
+        self.vec1.deinit();
+        self.vec2.deinit();
+    }
+};
+
+const GpuTorLayer = struct {
+    attn_ln_w: metal_mod.GpuBuf,
+    attn_ln_b: metal_mod.GpuBuf,
+    q: metal_mod.GpuLinear,
+    k: metal_mod.GpuLinear,
+    v: metal_mod.GpuLinear,
+    out_dense: metal_mod.GpuLinear,
+    inv_freq: metal_mod.GpuBuf,
+    ffn_ln_w: metal_mod.GpuBuf,
+    ffn_ln_b: metal_mod.GpuBuf,
+    inter_dense: metal_mod.GpuLinear,
+    ffn_dense: metal_mod.GpuLinear,
+
+    fn deinit(self: *GpuTorLayer) void {
+        self.attn_ln_w.deinit();
+        self.attn_ln_b.deinit();
+        self.q.deinit();
+        self.k.deinit();
+        self.v.deinit();
+        self.out_dense.deinit();
+        self.inv_freq.deinit();
+        self.ffn_ln_w.deinit();
+        self.ffn_ln_b.deinit();
+        self.inter_dense.deinit();
+        self.ffn_dense.deinit();
+    }
+};
+
+const GpuWeights = struct {
+    t_mlp0: metal_mod.GpuLinear,
+    t_mlp2: metal_mod.GpuLinear,
+    prot_fc1: metal_mod.GpuLinear,
+    prot_fc2: metal_mod.GpuLinear,
+    coord_mlp0: metal_mod.GpuLinear,
+    coord_mlp2: metal_mod.GpuLinear,
+    lig_dist: GpuDistanceBias,
+    cplx_dist: GpuDistanceBias,
+    lig_blocks: [N_LIG_BLOCKS]GpuDiTBlock,
+    self_blocks: [N_SELF_BLOCKS]GpuDiTBlock,
+    tr_fc1: metal_mod.GpuLinear,
+    tr_fc2: metal_mod.GpuLinear,
+    rot_fc1: metal_mod.GpuLinear,
+    rot_fc2: metal_mod.GpuLinear,
+    tor_vec0: metal_mod.GpuLinear,
+    tor_vec2: metal_mod.GpuLinear,
+    tor_layers: [N_TOR_LAYERS]GpuTorLayer,
+    tor_ln_after_w: metal_mod.GpuBuf,
+    tor_ln_after_b: metal_mod.GpuBuf,
+    tor_fc1: metal_mod.GpuLinear,
+    tor_fc2: metal_mod.GpuLinear,
+
+    fn uploadDist(mtl: *const metal_mod.MetalContext, db: *const DistanceBias) ?GpuDistanceBias {
+        return .{
+            .means = mtl.uploadF32(db.means) orelse return null,
+            .stds = mtl.uploadF32(db.stds) orelse return null,
+            .mul = mtl.uploadF32(db.mul) orelse return null,
+            .bias = mtl.uploadF32(db.bias) orelse return null,
+            .out1 = db.out1.upload(mtl) orelse return null,
+            .out2 = db.out2.upload(mtl) orelse return null,
+            .vec1 = db.vec1.upload(mtl) orelse return null,
+            .vec2 = db.vec2.upload(mtl) orelse return null,
+        };
+    }
+
+    fn uploadDiT(mtl: *const metal_mod.MetalContext, b: *const DiTBlock) ?GpuDiTBlock {
+        return .{
+            .q_proj = b.q_proj.upload(mtl) orelse return null,
+            .k_proj = b.k_proj.upload(mtl) orelse return null,
+            .v_proj = b.v_proj.upload(mtl) orelse return null,
+            .out_proj = b.out_proj.upload(mtl) orelse return null,
+            .mlp0 = b.mlp0.upload(mtl) orelse return null,
+            .mlp2 = b.mlp2.upload(mtl) orelse return null,
+            .adaln = b.adaln.upload(mtl) orelse return null,
+        };
+    }
+
+    fn uploadTor(mtl: *const metal_mod.MetalContext, l: *const TorLayer) ?GpuTorLayer {
+        return .{
+            .attn_ln_w = mtl.uploadF32(l.attn_ln.weight) orelse return null,
+            .attn_ln_b = mtl.uploadF32(l.attn_ln.bias) orelse return null,
+            .q = l.q.upload(mtl) orelse return null,
+            .k = l.k.upload(mtl) orelse return null,
+            .v = l.v.upload(mtl) orelse return null,
+            .out_dense = l.out_dense.upload(mtl) orelse return null,
+            .inv_freq = mtl.uploadF32(l.inv_freq) orelse return null,
+            .ffn_ln_w = mtl.uploadF32(l.ffn_ln.weight) orelse return null,
+            .ffn_ln_b = mtl.uploadF32(l.ffn_ln.bias) orelse return null,
+            .inter_dense = l.inter_dense.upload(mtl) orelse return null,
+            .ffn_dense = l.ffn_dense.upload(mtl) orelse return null,
+        };
+    }
+
+    fn upload(mtl: *const metal_mod.MetalContext, m: *const MatchaModel) ?GpuWeights {
+        const pool = metal_mod.MetalContext.withPoolPush();
+        defer metal_mod.MetalContext.withPoolPop(pool);
+
+        var gw: GpuWeights = undefined;
+        gw.t_mlp0 = m.t_mlp0.upload(mtl) orelse return null;
+        gw.t_mlp2 = m.t_mlp2.upload(mtl) orelse return null;
+        gw.prot_fc1 = m.prot_fc1.upload(mtl) orelse return null;
+        gw.prot_fc2 = m.prot_fc2.upload(mtl) orelse return null;
+        gw.coord_mlp0 = m.coord_mlp0.upload(mtl) orelse return null;
+        gw.coord_mlp2 = m.coord_mlp2.upload(mtl) orelse return null;
+        gw.lig_dist = uploadDist(mtl, &m.lig_dist) orelse return null;
+        gw.cplx_dist = uploadDist(mtl, &m.cplx_dist) orelse return null;
+        for (0..N_LIG_BLOCKS) |i| {
+            gw.lig_blocks[i] = uploadDiT(mtl, &m.lig_blocks[i]) orelse return null;
+        }
+        for (0..N_SELF_BLOCKS) |i| {
+            gw.self_blocks[i] = uploadDiT(mtl, &m.self_blocks[i]) orelse return null;
+        }
+        gw.tr_fc1 = m.tr_fc1.upload(mtl) orelse return null;
+        gw.tr_fc2 = m.tr_fc2.upload(mtl) orelse return null;
+        gw.rot_fc1 = m.rot_fc1.upload(mtl) orelse return null;
+        gw.rot_fc2 = m.rot_fc2.upload(mtl) orelse return null;
+        gw.tor_vec0 = m.tor_vec0.upload(mtl) orelse return null;
+        gw.tor_vec2 = m.tor_vec2.upload(mtl) orelse return null;
+        for (0..N_TOR_LAYERS) |i| {
+            gw.tor_layers[i] = uploadTor(mtl, &m.tor_layers[i]) orelse return null;
+        }
+        gw.tor_ln_after_w = mtl.uploadF32(m.tor_ln_after.weight) orelse return null;
+        gw.tor_ln_after_b = mtl.uploadF32(m.tor_ln_after.bias) orelse return null;
+        gw.tor_fc1 = m.tor_fc1.upload(mtl) orelse return null;
+        gw.tor_fc2 = m.tor_fc2.upload(mtl) orelse return null;
+        return gw;
+    }
+
+    fn deinit(self: *GpuWeights) void {
+        self.t_mlp0.deinit();
+        self.t_mlp2.deinit();
+        self.prot_fc1.deinit();
+        self.prot_fc2.deinit();
+        self.coord_mlp0.deinit();
+        self.coord_mlp2.deinit();
+        self.lig_dist.deinit();
+        self.cplx_dist.deinit();
+        for (&self.lig_blocks) |*b| b.deinit();
+        for (&self.self_blocks) |*b| b.deinit();
+        self.tr_fc1.deinit();
+        self.tr_fc2.deinit();
+        self.rot_fc1.deinit();
+        self.rot_fc2.deinit();
+        self.tor_vec0.deinit();
+        self.tor_vec2.deinit();
+        for (&self.tor_layers) |*l| l.deinit();
+        self.tor_ln_after_w.deinit();
+        self.tor_ln_after_b.deinit();
+        self.tor_fc1.deinit();
+        self.tor_fc2.deinit();
+    }
+};
+
+const GpuScratch = struct {
+    cap_lig: usize = 0,
+    cap_prot: usize = 0,
+    cap_rot: usize = 0,
+
+    // Inputs
+    lig_seq_init: metal_mod.GpuBuf = undefined, // [n_lig_cls, D]
+    lig_pos_cls: metal_mod.GpuBuf = undefined, // [n_lig_cls, 3]
+    prot_esm: metal_mod.GpuBuf = undefined, // [n_prot, LLM_D]
+    prot_ca: metal_mod.GpuBuf = undefined, // [n_prot, 3]
+    pos_all: metal_mod.GpuBuf = undefined, // [n_total, 3]
+    lig_node_types: metal_mod.GpuBuf = undefined, // [n_lig_cls] u32
+    cplx_node_types: metal_mod.GpuBuf = undefined, // [n_total] u32
+    mask_rot_f32: metal_mod.GpuBuf = undefined, // [nb, n_lig] f32
+    rot_vecs: metal_mod.GpuBuf = undefined, // [nb, 3] f32
+
+    // Activations
+    t_freq: metal_mod.GpuBuf = undefined, // [FREQ_D]
+    t_h: metal_mod.GpuBuf = undefined, // [D]
+    time_emb: metal_mod.GpuBuf = undefined, // [D]
+    mod_all: metal_mod.GpuBuf = undefined, // [6 * D]
+    lig_seq: metal_mod.GpuBuf = undefined, // [n_lig_cls, D]
+    prot_h: metal_mod.GpuBuf = undefined, // [n_prot, LLM_D]
+    prot_seq: metal_mod.GpuBuf = undefined, // [n_prot, D]
+    seq: metal_mod.GpuBuf = undefined, // [n_total, D]
+    tmp: metal_mod.GpuBuf = undefined, // [n_total, D]
+    q: metal_mod.GpuBuf = undefined, // [n_total, D]
+    k: metal_mod.GpuBuf = undefined, // [n_total, D]
+    v: metal_mod.GpuBuf = undefined, // [n_total, D]
+    attn_out: metal_mod.GpuBuf = undefined, // [n_total, D]
+    h_mlp: metal_mod.GpuBuf = undefined, // [n_total, MLP_D]
+    coord_h: metal_mod.GpuBuf = undefined, // [n_total, D]
+    coord_o: metal_mod.GpuBuf = undefined, // [n_total, D]
+
+    // Distance bias scratch
+    lig_pair: metal_mod.GpuBuf = undefined, // [H, n_lig_cls, n_lig_cls]
+    cplx_pair: metal_mod.GpuBuf = undefined, // [H, n_total, n_total]
+    dist_g_in: metal_mod.GpuBuf = undefined, // [n_pairs_max, K_GAUSS]
+    dist_dlm_in: metal_mod.GpuBuf = undefined, // [n_pairs_max, 3]
+    dist_dlm_neg: metal_mod.GpuBuf = undefined, // [n_pl_max, 3]
+    dist_gh: metal_mod.GpuBuf = undefined, // [n_pairs_max, K_GAUSS]
+    dist_edge_h: metal_mod.GpuBuf = undefined, // [n_pairs_max, H]
+    dist_vh: metal_mod.GpuBuf = undefined, // [n_pairs_max, 128]
+    dist_vec_h: metal_mod.GpuBuf = undefined, // [n_pairs_max, H]
+    dist_vhn: metal_mod.GpuBuf = undefined, // [n_pl_max, 128]
+    dist_vec_neg_h: metal_mod.GpuBuf = undefined, // [n_pl_max, H]
+
+    // Heads + torsion scratch
+    head_h_tr: metal_mod.GpuBuf = undefined, // [D]
+    head_h_rot: metal_mod.GpuBuf = undefined, // [D]
+    v_tr: metal_mod.GpuBuf = undefined, // [3]
+    v_rot: metal_mod.GpuBuf = undefined, // [3]
+    tor_h: metal_mod.GpuBuf = undefined, // [nb, D]
+    tor_in: metal_mod.GpuBuf = undefined, // [nb, D]
+    tor_tmp: metal_mod.GpuBuf = undefined, // [nb, D]
+    tor_q: metal_mod.GpuBuf = undefined, // [nb, D]
+    tor_k: metal_mod.GpuBuf = undefined, // [nb, D]
+    tor_v: metal_mod.GpuBuf = undefined, // [nb, D]
+    tor_attn: metal_mod.GpuBuf = undefined, // [nb, D]
+    tor_ffn: metal_mod.GpuBuf = undefined, // [nb, MLP_D]
+    tor_head_h: metal_mod.GpuBuf = undefined, // [nb, D]
+    v_tor: metal_mod.GpuBuf = undefined, // [nb]
+
+    allocated: bool = false,
+
+    fn deinit(self: *GpuScratch) void {
+        if (!self.allocated) return;
+        self.lig_seq_init.deinit();
+        self.lig_pos_cls.deinit();
+        self.prot_esm.deinit();
+        self.prot_ca.deinit();
+        self.pos_all.deinit();
+        self.lig_node_types.deinit();
+        self.cplx_node_types.deinit();
+        self.mask_rot_f32.deinit();
+        self.rot_vecs.deinit();
+        self.t_freq.deinit();
+        self.t_h.deinit();
+        self.time_emb.deinit();
+        self.mod_all.deinit();
+        self.lig_seq.deinit();
+        self.prot_h.deinit();
+        self.prot_seq.deinit();
+        self.seq.deinit();
+        self.tmp.deinit();
+        self.q.deinit();
+        self.k.deinit();
+        self.v.deinit();
+        self.attn_out.deinit();
+        self.h_mlp.deinit();
+        self.coord_h.deinit();
+        self.coord_o.deinit();
+        self.lig_pair.deinit();
+        self.cplx_pair.deinit();
+        self.dist_g_in.deinit();
+        self.dist_dlm_in.deinit();
+        self.dist_dlm_neg.deinit();
+        self.dist_gh.deinit();
+        self.dist_edge_h.deinit();
+        self.dist_vh.deinit();
+        self.dist_vec_h.deinit();
+        self.dist_vhn.deinit();
+        self.dist_vec_neg_h.deinit();
+        self.head_h_tr.deinit();
+        self.head_h_rot.deinit();
+        self.v_tr.deinit();
+        self.v_rot.deinit();
+        self.tor_h.deinit();
+        self.tor_in.deinit();
+        self.tor_tmp.deinit();
+        self.tor_q.deinit();
+        self.tor_k.deinit();
+        self.tor_v.deinit();
+        self.tor_attn.deinit();
+        self.tor_ffn.deinit();
+        self.tor_head_h.deinit();
+        self.v_tor.deinit();
+        self.allocated = false;
+    }
+
+    fn ensure(self: *GpuScratch, mtl: *const metal_mod.MetalContext, n_lig: usize, n_prot: usize, nb: usize) bool {
+        const req_lig = @max(n_lig, 1);
+        const req_prot = @max(n_prot, 1);
+        const req_rot = @max(nb, 1);
+        if (self.allocated and req_lig <= self.cap_lig and req_prot <= self.cap_prot and req_rot <= self.cap_rot) {
+            return true;
+        }
+        self.deinit();
+        const cl = @max(req_lig, self.cap_lig);
+        const cp = @max(req_prot, self.cap_prot);
+        const cr = @max(req_rot, self.cap_rot);
+        const clc = cl + 2;
+        const ct = clc + cp;
+        const n_pl = cp * clc;
+        const n_pairs = clc * clc + n_pl;
+
+        self.lig_seq_init = mtl.allocBuf(clc * D * 4) orelse return false;
+        self.lig_pos_cls = mtl.allocBuf(clc * 3 * 4) orelse return false;
+        self.prot_esm = mtl.allocBuf(cp * LLM_D * 4) orelse return false;
+        self.prot_ca = mtl.allocBuf(cp * 3 * 4) orelse return false;
+        self.pos_all = mtl.allocBuf(ct * 3 * 4) orelse return false;
+        self.lig_node_types = mtl.allocBuf(clc * 4) orelse return false;
+        self.cplx_node_types = mtl.allocBuf(ct * 4) orelse return false;
+        self.mask_rot_f32 = mtl.allocBuf(cr * cl * 4) orelse return false;
+        self.rot_vecs = mtl.allocBuf(cr * 3 * 4) orelse return false;
+        self.t_freq = mtl.allocBuf(FREQ_D * 4) orelse return false;
+        self.t_h = mtl.allocBuf(D * 4) orelse return false;
+        self.time_emb = mtl.allocBuf(D * 4) orelse return false;
+        self.mod_all = mtl.allocBuf(6 * D * 4) orelse return false;
+        self.lig_seq = mtl.allocBuf(clc * D * 4) orelse return false;
+        self.prot_h = mtl.allocBuf(cp * LLM_D * 4) orelse return false;
+        self.prot_seq = mtl.allocBuf(cp * D * 4) orelse return false;
+        self.seq = mtl.allocBuf(ct * D * 4) orelse return false;
+        self.tmp = mtl.allocBuf(ct * D * 4) orelse return false;
+        self.q = mtl.allocBuf(ct * D * 4) orelse return false;
+        self.k = mtl.allocBuf(ct * D * 4) orelse return false;
+        self.v = mtl.allocBuf(ct * D * 4) orelse return false;
+        self.attn_out = mtl.allocBuf(ct * D * 4) orelse return false;
+        self.h_mlp = mtl.allocBuf(ct * MLP_D * 4) orelse return false;
+        self.coord_h = mtl.allocBuf(ct * D * 4) orelse return false;
+        self.coord_o = mtl.allocBuf(ct * D * 4) orelse return false;
+        self.lig_pair = mtl.allocBuf(H * clc * clc * 4) orelse return false;
+        self.cplx_pair = mtl.allocBuf(H * ct * ct * 4) orelse return false;
+        self.dist_g_in = mtl.allocBuf(n_pairs * K_GAUSS * 4) orelse return false;
+        self.dist_dlm_in = mtl.allocBuf(n_pairs * 3 * 4) orelse return false;
+        self.dist_dlm_neg = mtl.allocBuf(n_pl * 3 * 4) orelse return false;
+        self.dist_gh = mtl.allocBuf(n_pairs * K_GAUSS * 4) orelse return false;
+        self.dist_edge_h = mtl.allocBuf(n_pairs * H * 4) orelse return false;
+        self.dist_vh = mtl.allocBuf(n_pairs * 128 * 4) orelse return false;
+        self.dist_vec_h = mtl.allocBuf(n_pairs * H * 4) orelse return false;
+        self.dist_vhn = mtl.allocBuf(n_pl * 128 * 4) orelse return false;
+        self.dist_vec_neg_h = mtl.allocBuf(n_pl * H * 4) orelse return false;
+        self.head_h_tr = mtl.allocBuf(D * 4) orelse return false;
+        self.head_h_rot = mtl.allocBuf(D * 4) orelse return false;
+        self.v_tr = mtl.allocBuf(3 * 4) orelse return false;
+        self.v_rot = mtl.allocBuf(3 * 4) orelse return false;
+        self.tor_h = mtl.allocBuf(cr * D * 4) orelse return false;
+        self.tor_in = mtl.allocBuf(cr * D * 4) orelse return false;
+        self.tor_tmp = mtl.allocBuf(cr * D * 4) orelse return false;
+        self.tor_q = mtl.allocBuf(cr * D * 4) orelse return false;
+        self.tor_k = mtl.allocBuf(cr * D * 4) orelse return false;
+        self.tor_v = mtl.allocBuf(cr * D * 4) orelse return false;
+        self.tor_attn = mtl.allocBuf(cr * D * 4) orelse return false;
+        self.tor_ffn = mtl.allocBuf(cr * MLP_D * 4) orelse return false;
+        self.tor_head_h = mtl.allocBuf(cr * D * 4) orelse return false;
+        self.v_tor = mtl.allocBuf(cr * 4) orelse return false;
+
+        self.cap_lig = cl;
+        self.cap_prot = cp;
+        self.cap_rot = cr;
+        self.allocated = true;
+        return true;
+    }
+};
+
 pub const ForwardOutput = struct {
     v_tr: Vec3f,
     v_rot: Vec3f,
@@ -196,6 +591,8 @@ pub const MatchaModel = struct {
     allocator: Allocator,
     use_qk_bias: bool,
     metal: ?*const metal_mod.MetalContext,
+    gpu_weights: ?GpuWeights = null,
+    gpu_scratch: GpuScratch = .{},
 
     cls_token_tr: []f32, // [D]
     cls_token_rot: []f32, // [D]
@@ -242,6 +639,8 @@ pub const MatchaModel = struct {
         m.allocator = allocator;
         m.use_qk_bias = use_qk_bias;
         m.metal = metal;
+        m.gpu_weights = null;
+        m.gpu_scratch = .{};
 
         m.cls_token_tr = try st.loadF32Alloc(allocator, "cls_token_tr", &.{ 1, 1, D });
         m.cls_token_rot = try st.loadF32Alloc(allocator, "cls_token_rot", &.{ 1, 1, D });
@@ -283,10 +682,16 @@ pub const MatchaModel = struct {
         m.tor_ln_after = try LayerNormParams.load(&st, allocator, "tor_decoder.emb_layer_norm_after", D);
         m.tor_fc1 = try Linear.load(&st, allocator, "tor_head.fc1", D, D, true);
         m.tor_fc2 = try Linear.load(&st, allocator, "tor_head.fc2", D, 1, true);
+
+        if (metal) |mtl| {
+            m.gpu_weights = GpuWeights.upload(mtl, &m);
+        }
         return m;
     }
 
     pub fn deinit(self: *MatchaModel) void {
+        self.gpu_scratch.deinit();
+        if (self.gpu_weights) |*gw| gw.deinit();
         const a = self.allocator;
         a.free(self.cls_token_tr);
         a.free(self.cls_token_rot);
@@ -314,19 +719,18 @@ pub const MatchaModel = struct {
         self.* = undefined;
     }
 
-    // --- Activations & Norms ---
+    // --- Activations & Norms (CPU) ---
     inline fn silu(x: f32) f32 {
         return x / (1.0 + @exp(-x));
     }
     extern "c" fn erf(x: f64) f64;
     inline fn geluExact(x: f32) f32 {
-        // Exact erf-based GELU matching PyTorch F.gelu (approximate='none')
         const inv_sqrt2: f64 = 0.70710678118654752440;
         const xf: f64 = x;
         return @floatCast(0.5 * xf * (1.0 + erf(xf * inv_sqrt2)));
     }
     inline fn geluTanh(x: f32) f32 {
-        const s: f32 = 0.7978845608028654; // sqrt(2/pi)
+        const s: f32 = 0.7978845608028654;
         const inner = s * (x + 0.044715 * x * x * x);
         return 0.5 * x * (1.0 + std.math.tanh(inner));
     }
@@ -358,16 +762,6 @@ pub const MatchaModel = struct {
                 yr[c] = acc;
             }
         }
-    }
-
-    fn linearForward(self: *const MatchaModel, lin: *const Linear, x: []const f32, y: []f32, rows: usize) void {
-        // Dispatch large GEMMs to Apple Metal GPU when enabled.
-        if (self.metal) |mtl| {
-            if (rows * lin.out_dim * lin.in_dim >= 64 * 1024 * 8) {
-                if (mtl.gemmNT(x, lin.weight, lin.bias, y, rows, lin.out_dim, lin.in_dim)) return;
-            }
-        }
-        linearForwardCpu(lin, x, y, rows);
     }
 
     fn layerNormNoAffine(x: []const f32, out: []f32, rows: usize, dim: usize, eps: f32) void {
@@ -406,8 +800,298 @@ pub const MatchaModel = struct {
         }
     }
 
+    // --- Single-command-buffer GPU forwardStep ---
+
+    /// Prepare static per-complex inputs (ligand atom embeddings, node types, protein CA/ESM, torsion mask)
+    /// into unified-memory GPU scratch buffers. Called once per Euler stage or per standalone forwardStep.
+    pub fn prepareGpuStatic(
+        self: *MatchaModel,
+        lig_feat: *const feat_mod.LigFeatures,
+        prot_ca_pos: []const Vec3f,
+        prot_aa_tokens: []const u8,
+        prot_esm_emb: []const f32,
+    ) bool {
+        const mtl = self.metal orelse return false;
+        if (self.gpu_weights == null) return false;
+        const n_lig = lig_feat.n_atoms;
+        const n_prot = prot_ca_pos.len;
+        const n_lig_cls = n_lig + 2;
+        const nb = lig_feat.nRotBonds();
+        if (!self.gpu_scratch.ensure(mtl, n_lig, n_prot, nb)) return false;
+
+        const sc = &self.gpu_scratch;
+
+        // 1. Ligand atom embeddings + 2 CLS tokens
+        const lsi = sc.lig_seq_init.sliceF32();
+        @memcpy(lsi[0..D], self.cls_token_tr);
+        @memcpy(lsi[D .. 2 * D], self.cls_token_rot);
+        for (0..n_lig) |i| {
+            const dst = lsi[(2 + i) * D .. (3 + i) * D];
+            @memset(dst, 0.0);
+            const row_x = lig_feat.x[i * 16 .. (i + 1) * 16];
+            for (0..16) |fi| {
+                const idx = row_x[fi];
+                const emb = self.atom_embs[fi][idx * D .. (idx + 1) * D];
+                for (0..D) |c| dst[c] += emb[c];
+            }
+        }
+
+        // 2. Node types for ligand-only and complex DistanceBias
+        const lnt = sc.lig_node_types.sliceU32();
+        lnt[0] = @intCast(LIG_NUM_TYPES - 2);
+        lnt[1] = @intCast(LIG_NUM_TYPES - 1);
+        for (0..n_lig) |i| lnt[2 + i] = lig_feat.x[i * 16];
+
+        const cnt = sc.cplx_node_types.sliceU32();
+        cnt[0] = @intCast(COMPLEX_NUM_TYPES - 2);
+        cnt[1] = @intCast(COMPLEX_NUM_TYPES - 1);
+        for (0..n_lig) |i| cnt[2 + i] = lig_feat.x[i * 16];
+        for (prot_aa_tokens, 0..) |aa, i| cnt[n_lig_cls + i] = @as(u32, aa) + @as(u32, N_LIG_ATOM_TYPES);
+
+        // 3. Protein ESM embeddings + CA coordinates
+        @memcpy(sc.prot_esm.sliceF32()[0 .. n_prot * LLM_D], prot_esm_emb[0 .. n_prot * LLM_D]);
+        const pca = sc.prot_ca.sliceF32();
+        for (prot_ca_pos, 0..) |p, i| {
+            pca[i * 3 + 0] = p[0];
+            pca[i * 3 + 1] = p[1];
+            pca[i * 3 + 2] = p[2];
+        }
+        // Also populate static protein portion of pos_all
+        @memcpy(sc.pos_all.sliceF32()[n_lig_cls * 3 .. (n_lig_cls + n_prot) * 3], pca[0 .. n_prot * 3]);
+
+        // 4. Torsion mask as f32
+        if (nb > 0) {
+            const mr = sc.mask_rot_f32.sliceF32();
+            for (0..nb * n_lig) |k| mr[k] = if (lig_feat.mask_rotate[k]) 1.0 else 0.0;
+        }
+        return true;
+    }
+
+    fn encodeGpuDiTBlock(
+        mtl: *const metal_mod.MetalContext,
+        enc: metal_mod.Encoder,
+        blk: *const GpuDiTBlock,
+        sc: *const GpuScratch,
+        seq_buf: metal_mod.GpuBuf,
+        pair_buf: metal_mod.GpuBuf,
+        l_u32: u32,
+        update_bias: bool,
+    ) void {
+        const d_u32: u32 = D;
+        const h_u32: u32 = H;
+        const hd_u32: u32 = HD;
+
+        // adaLN modulation: SiLU(time_emb) -> Linear(D -> 6D)
+        // We store SiLU(time_emb) into t_h (or fuse into gemm_nt_small? No, act is on output! Compute via t_mlp2 act=1 -> time_emb already SiLU'd? Wait: time_emb is used directly as input to adaln with SiLU!)
+        // Wait: in Matcha, time_emb is reused across all 14 blocks with silu(time_emb). We compute silu(time_emb) ONCE in forwardStepGpu into sc.t_h!
+        mtl.encGemm(enc, sc.t_h, blk.adaln, sc.mod_all, 1, 0);
+
+        // modulate(norm1(x))
+        mtl.encLnNoAffineMod(enc, seq_buf, sc.mod_all, sc.tmp, l_u32, d_u32, 0, D, 1e-6);
+
+        // Q, K, V
+        mtl.encGemm(enc, sc.tmp, blk.q_proj, sc.q, l_u32, 0);
+        mtl.encGemm(enc, sc.tmp, blk.k_proj, sc.k, l_u32, 0);
+        mtl.encGemm(enc, sc.tmp, blk.v_proj, sc.v, l_u32, 0);
+
+        // Fused single-pass online-softmax biased MHA
+        mtl.encAttn(enc, sc.q, sc.k, sc.v, pair_buf, sc.attn_out, l_u32, h_u32, hd_u32, update_bias);
+
+        // out_proj + gate_msa residual
+        mtl.encGemm(enc, sc.attn_out, blk.out_proj, sc.tmp, l_u32, 0);
+        mtl.encGateAdd(enc, seq_buf, sc.tmp, sc.mod_all, l_u32, d_u32, 2 * D);
+
+        // modulate(norm2(x)) -> MLP (GELU tanh) -> gate_mlp residual
+        mtl.encLnNoAffineMod(enc, seq_buf, sc.mod_all, sc.tmp, l_u32, d_u32, 3 * D, 4 * D, 1e-6);
+        mtl.encGemm(enc, sc.tmp, blk.mlp0, sc.h_mlp, l_u32, 3); // act=3: gelu_tanh
+        mtl.encGemm(enc, sc.h_mlp, blk.mlp2, sc.tmp, l_u32, 0);
+        mtl.encGateAdd(enc, seq_buf, sc.tmp, sc.mod_all, l_u32, d_u32, 5 * D);
+    }
+
+    fn encodeGpuDistBias(
+        mtl: *const metal_mod.MetalContext,
+        enc: metal_mod.Encoder,
+        db: *const GpuDistanceBias,
+        sc: *const GpuScratch,
+        pos_buf: metal_mod.GpuBuf,
+        node_types_buf: metal_mod.GpuBuf,
+        out_pair: metal_mod.GpuBuf,
+        l_lig: u32,
+        l_prot: u32,
+        has_prot: bool,
+    ) void {
+        const n_tot: u32 = l_lig + (if (has_prot) l_prot else 0);
+        const num_types: u32 = if (has_prot) COMPLEX_NUM_TYPES else LIG_NUM_TYPES;
+        const n_pairs: u32 = l_lig * l_lig + (if (has_prot) l_prot * l_lig else 0);
+        const n_pl: u32 = if (has_prot) l_prot * l_lig else 0;
+
+        mtl.encZero(enc, out_pair, @as(u32, H) * n_tot * n_tot);
+        mtl.encDistFeatures(enc, pos_buf, node_types_buf, db.means, db.stds, db.mul, db.bias, sc.dist_g_in, sc.dist_dlm_in, sc.dist_dlm_neg, l_lig, l_prot, num_types, has_prot);
+
+        // out_proj(g_in) -> [n_pairs, H] (GELU exact)
+        mtl.encGemm(enc, sc.dist_g_in, db.out1, sc.dist_gh, n_pairs, 2);
+        mtl.encGemm(enc, sc.dist_gh, db.out2, sc.dist_edge_h, n_pairs, 0);
+
+        // vector_proj(dlm_in) -> [n_pairs, H] (GELU exact)
+        mtl.encGemm(enc, sc.dist_dlm_in, db.vec1, sc.dist_vh, n_pairs, 2);
+        mtl.encGemm(enc, sc.dist_vh, db.vec2, sc.dist_vec_h, n_pairs, 0);
+
+        if (has_prot and n_pl > 0) {
+            mtl.encGemm(enc, sc.dist_dlm_neg, db.vec1, sc.dist_vhn, n_pl, 2);
+            mtl.encGemm(enc, sc.dist_vhn, db.vec2, sc.dist_vec_neg_h, n_pl, 0);
+        }
+
+        mtl.encDistScatter(enc, sc.dist_edge_h, sc.dist_vec_h, sc.dist_vec_neg_h, out_pair, l_lig, l_prot, num_types, has_prot);
+    }
+
+    /// Execute one full Matcha `forwardStep` in a SINGLE Metal command buffer submission.
+    /// Assumes `prepareGpuStatic` has already been called for this complex.
+    pub fn forwardStepGpuPrepared(
+        self: *MatchaModel,
+        lig_feat: *const feat_mod.LigFeatures,
+        lig_pos: []const Vec3f,
+        n_prot: usize,
+        t: f32,
+    ) !ForwardOutput {
+        const mtl = self.metal orelse return error.NoMetal;
+        const gw = &(self.gpu_weights orelse return error.NoMetal);
+        const sc = &self.gpu_scratch;
+        const n_lig = lig_feat.n_atoms;
+        const n_lig_cls = n_lig + 2;
+        const n_total = n_lig_cls + n_prot;
+        const nb = lig_feat.nRotBonds();
+
+        const pool = metal_mod.MetalContext.withPoolPush();
+        defer metal_mod.MetalContext.withPoolPop(pool);
+
+        // Write dynamic per-step host inputs (tiny: ~400 bytes for 32-atom ligand!)
+        var lig_center: Vec3f = .{ 0, 0, 0 };
+        for (lig_pos) |p| {
+            lig_center[0] += p[0];
+            lig_center[1] += p[1];
+            lig_center[2] += p[2];
+        }
+        const inv_nl = 1.0 / @as(f32, @floatFromInt(n_lig));
+        lig_center = .{ lig_center[0] * inv_nl, lig_center[1] * inv_nl, lig_center[2] * inv_nl };
+
+        const lp = sc.lig_pos_cls.sliceF32();
+        lp[0] = lig_center[0];
+        lp[1] = lig_center[1];
+        lp[2] = lig_center[2];
+        lp[3] = lig_center[0];
+        lp[4] = lig_center[1];
+        lp[5] = lig_center[2];
+        for (lig_pos, 0..) |p, i| {
+            lp[(2 + i) * 3 + 0] = p[0];
+            lp[(2 + i) * 3 + 1] = p[1];
+            lp[(2 + i) * 3 + 2] = p[2];
+        }
+        @memcpy(sc.pos_all.sliceF32()[0 .. n_lig_cls * 3], lp[0 .. n_lig_cls * 3]);
+
+        // Copy initial ligand embeddings (10 KB) into working buffer `lig_seq`
+        @memcpy(sc.lig_seq.sliceF32()[0 .. n_lig_cls * D], sc.lig_seq_init.sliceF32()[0 .. n_lig_cls * D]);
+
+        // Torsion bond vectors
+        if (nb > 0) {
+            const rv = sc.rot_vecs.sliceF32();
+            for (lig_feat.rot_bonds, 0..) |rb, bi| {
+                const pu = lig_pos[rb[0]];
+                const pv = lig_pos[rb[1]];
+                rv[bi * 3 + 0] = pu[0] - pv[0];
+                rv[bi * 3 + 1] = pu[1] - pv[1];
+                rv[bi * 3 + 2] = pu[2] - pv[2];
+            }
+        }
+
+        // Encode entire forwardStep into a SINGLE MTLCommandBuffer / MTLComputeCommandEncoder
+        const enc = mtl.beginEncoder() orelse return error.MetalEncodeFailed;
+        const n_lc_u: u32 = @intCast(n_lig_cls);
+        const n_p_u: u32 = @intCast(n_prot);
+        const n_t_u: u32 = @intCast(n_total);
+        const d_u: u32 = D;
+
+        // 1. Time embedding: freq(t) -> mlp0(SiLU -> time_emb) -> mlp2(SiLU -> t_h for adaLN)
+        mtl.encTimestepFreq(enc, sc.t_freq, t);
+        mtl.encGemm(enc, sc.t_freq, gw.t_mlp0, sc.time_emb, 1, 1); // SiLU
+        mtl.encGemm(enc, sc.time_emb, gw.t_mlp2, sc.t_h, 1, 1); // SiLU directly into t_h
+
+        // 2. Ligand distance bias + 2 ligand DiT blocks + coord_pos_encoding
+        encodeGpuDistBias(mtl, enc, &gw.lig_dist, sc, sc.lig_pos_cls, sc.lig_node_types, sc.lig_pair, n_lc_u, 0, false);
+        for (&gw.lig_blocks) |*blk| {
+            encodeGpuDiTBlock(mtl, enc, blk, sc, sc.lig_seq, sc.lig_pair, n_lc_u, self.use_qk_bias);
+        }
+        mtl.encGemm(enc, sc.lig_pos_cls, gw.coord_mlp0, sc.coord_h, n_lc_u, 1);
+        mtl.encGemm(enc, sc.coord_h, gw.coord_mlp2, sc.coord_o, n_lc_u, 0);
+        mtl.encAdd(enc, sc.lig_seq, sc.coord_o, n_lc_u * d_u);
+
+        // 3. Protein embedder (480 -> 480 GELU_exact -> 320) + coord_pos_encoding
+        mtl.encGemm(enc, sc.prot_esm, gw.prot_fc1, sc.prot_h, n_p_u, 2);
+        mtl.encGemm(enc, sc.prot_h, gw.prot_fc2, sc.prot_seq, n_p_u, 0);
+        mtl.encGemm(enc, sc.prot_ca, gw.coord_mlp0, sc.coord_h, n_p_u, 1);
+        mtl.encGemm(enc, sc.coord_h, gw.coord_mlp2, sc.coord_o, n_p_u, 0);
+        mtl.encAdd(enc, sc.prot_seq, sc.coord_o, n_p_u * d_u);
+
+        // 4. Concat ligand + protein sequence
+        mtl.encConcatSeq(enc, sc.lig_seq, sc.prot_seq, sc.seq, n_lc_u, n_p_u, d_u);
+
+        // 5. Complex distance bias + 12 complex DiT blocks
+        encodeGpuDistBias(mtl, enc, &gw.cplx_dist, sc, sc.pos_all, sc.cplx_node_types, sc.cplx_pair, n_lc_u, n_p_u, true);
+        for (&gw.self_blocks) |*blk| {
+            encodeGpuDiTBlock(mtl, enc, blk, sc, sc.seq, sc.cplx_pair, n_t_u, self.use_qk_bias);
+        }
+
+        // 6. Translation & rotation heads (timm.Mlp: exact GELU)
+        mtl.encGemmOff(enc, sc.seq, 0, gw.tr_fc1, sc.head_h_tr, 0, 1, 2);
+        mtl.encGemmOff(enc, sc.head_h_tr, 0, gw.tr_fc2, sc.v_tr, 0, 1, 0);
+        mtl.encGemmOff(enc, sc.seq, D * 4, gw.rot_fc1, sc.head_h_rot, 0, 1, 2);
+        mtl.encGemmOff(enc, sc.head_h_rot, 0, gw.rot_fc2, sc.v_rot, 0, 1, 0);
+
+        // 7. Torsion decoder
+        if (nb > 0) {
+            const nb_u: u32 = @intCast(nb);
+            mtl.encGemm(enc, sc.rot_vecs, gw.tor_vec0, sc.tor_h, nb_u, 1); // SiLU
+            mtl.encGemm(enc, sc.tor_h, gw.tor_vec2, sc.tor_in, nb_u, 0);
+            mtl.encTorPoolAdd(enc, sc.tor_in, sc.seq, sc.mask_rot_f32, nb_u, @intCast(n_lig), d_u);
+
+            for (&gw.tor_layers) |*lay| {
+                mtl.encLnAffine(enc, sc.tor_in, lay.attn_ln_w, lay.attn_ln_b, sc.tor_tmp, nb_u, d_u, 1e-5);
+                mtl.encGemm(enc, sc.tor_tmp, lay.q, sc.tor_q, nb_u, 0);
+                mtl.encGemm(enc, sc.tor_tmp, lay.k, sc.tor_k, nb_u, 0);
+                mtl.encGemm(enc, sc.tor_tmp, lay.v, sc.tor_v, nb_u, 0);
+                mtl.encRope1D(enc, sc.tor_q, lay.inv_freq, nb_u, H, HD);
+                mtl.encRope1D(enc, sc.tor_k, lay.inv_freq, nb_u, H, HD);
+                mtl.encAttn(enc, sc.tor_q, sc.tor_k, sc.tor_v, null, sc.tor_attn, nb_u, H, HD, false);
+                mtl.encGemm(enc, sc.tor_attn, lay.out_dense, sc.tor_tmp, nb_u, 0);
+                mtl.encAdd(enc, sc.tor_in, sc.tor_tmp, nb_u * d_u);
+
+                mtl.encLnAffine(enc, sc.tor_in, lay.ffn_ln_w, lay.ffn_ln_b, sc.tor_tmp, nb_u, d_u, 1e-5);
+                mtl.encGemm(enc, sc.tor_tmp, lay.inter_dense, sc.tor_ffn, nb_u, 2); // exact GELU
+                mtl.encGemm(enc, sc.tor_ffn, lay.ffn_dense, sc.tor_tmp, nb_u, 0);
+                mtl.encAdd(enc, sc.tor_in, sc.tor_tmp, nb_u * d_u);
+            }
+
+            mtl.encLnAffine(enc, sc.tor_in, gw.tor_ln_after_w, gw.tor_ln_after_b, sc.tor_tmp, nb_u, d_u, 1e-5);
+            mtl.encGemm(enc, sc.tor_tmp, gw.tor_fc1, sc.tor_head_h, nb_u, 2); // exact GELU
+            mtl.encGemm(enc, sc.tor_head_h, gw.tor_fc2, sc.v_tor, nb_u, 0);
+        }
+
+        enc.endAndWait();
+
+        const tr_s = sc.v_tr.sliceF32();
+        const rot_s = sc.v_rot.sliceF32();
+        const v_tor = try self.allocator.alloc(f32, nb);
+        if (nb > 0) @memcpy(v_tor, sc.v_tor.sliceF32()[0..nb]);
+
+        return .{
+            .v_tr = .{ tr_s[0], tr_s[1], tr_s[2] },
+            .v_rot = .{ rot_s[0], rot_s[1], rot_s[2] },
+            .v_tor = v_tor,
+        };
+    }
+
+    // --- CPU reference path ---
+
     fn computeTimestepEmb(self: *const MatchaModel, t: f32, out: []f32) void {
-        // TimestepEmbedder with scale_factor = 1, frequency_embedding_size = 256
         var freq: [FREQ_D]f32 = undefined;
         const half = FREQ_D / 2;
         const neg_log_max: f64 = -@log(@as(f64, 10000.0));
@@ -438,7 +1122,7 @@ pub const MatchaModel = struct {
         for (h) |*v| v.* = silu(v.*);
         const o = try self.allocator.alloc(f32, n * D);
         defer self.allocator.free(o);
-        self.linearForward(&self.coord_mlp2, h, o, n);
+        linearForwardCpu(&self.coord_mlp2, h, o, n);
         for (0..n * D) |i| seq[i] += o[i];
     }
 
@@ -448,7 +1132,7 @@ pub const MatchaModel = struct {
         pos: []const Vec3f,
         lig_toks: []const u32,
         prot_toks: ?[]const u8,
-        out_pair: []f32, // [H, N, N]
+        out_pair: []f32,
     ) !void {
         const a = self.allocator;
         const n = pos.len;
@@ -458,8 +1142,8 @@ pub const MatchaModel = struct {
 
         const node_types = try a.alloc(usize, n);
         defer a.free(node_types);
-        node_types[0] = num_types - 2; // cls_tr
-        node_types[1] = num_types - 1; // cls_rot
+        node_types[0] = num_types - 2;
+        node_types[1] = num_types - 1;
         for (lig_toks, 0..) |lt, i| node_types[2 + i] = lt;
         if (prot_toks) |pt| {
             for (pt, 0..) |aa, i| node_types[2 + lig_toks.len + i] = @as(usize, aa) + N_LIG_ATOM_TYPES;
@@ -475,9 +1159,6 @@ pub const MatchaModel = struct {
             }
         }.f;
 
-        // Precompute batched Gaussian features for unique active (i, j) pairs:
-        //   ligand-only: l_lig * l_lig pairs
-        //   complex:     l_lig * l_lig + l_prot * l_lig unique distance pairs (reuse for symmetric transpose)
         const n_pairs = if (prot_toks == null) l_lig * l_lig else l_lig * l_lig + l_prot * l_lig;
         const g_in = try a.alloc(f32, n_pairs * K_GAUSS);
         defer a.free(g_in);
@@ -516,7 +1197,6 @@ pub const MatchaModel = struct {
         if (prot_toks != null) {
             for (l_lig..n) |p| {
                 for (0..l_lig) |l| {
-                    // Row p (prot), col l (lig): pos[l] - pos[p]
                     const dx = pos[l][0] - pos[p][0];
                     const dy = pos[l][1] - pos[p][1];
                     const dz = pos[l][2] - pos[p][2];
@@ -536,25 +1216,22 @@ pub const MatchaModel = struct {
             }
         }
 
-        // Batched out_proj(g_in) -> [n_pairs, H]
         const gh = try a.alloc(f32, n_pairs * K_GAUSS);
         defer a.free(gh);
-        self.linearForward(&db.out1, g_in, gh, n_pairs);
+        linearForwardCpu(&db.out1, g_in, gh, n_pairs);
         for (gh) |*v| v.* = geluExact(v.*);
         const edge_h = try a.alloc(f32, n_pairs * H);
         defer a.free(edge_h);
-        self.linearForward(&db.out2, gh, edge_h, n_pairs);
+        linearForwardCpu(&db.out2, gh, edge_h, n_pairs);
 
-        // Batched vector_proj(dlm_in) -> [n_pairs, H]
         const vh = try a.alloc(f32, n_pairs * 128);
         defer a.free(vh);
-        self.linearForward(&db.vec1, dlm_in, vh, n_pairs);
+        linearForwardCpu(&db.vec1, dlm_in, vh, n_pairs);
         for (vh) |*v| v.* = geluExact(v.*);
         const vec_h = try a.alloc(f32, n_pairs * H);
         defer a.free(vec_h);
-        self.linearForward(&db.vec2, vh, vec_h, n_pairs);
+        linearForwardCpu(&db.vec2, vh, vec_h, n_pairs);
 
-        // Scatter lig-lig
         pidx = 0;
         for (0..l_lig) |i| {
             for (0..l_lig) |j| {
@@ -563,7 +1240,6 @@ pub const MatchaModel = struct {
             }
         }
 
-        // Complex prot-lig + lig-prot (only compute vector_proj(-dlm) for the prot-lig slice!)
         if (prot_toks != null) {
             const n_pl = l_prot * l_lig;
             const dlm_neg = try a.alloc(f32, n_pl * 3);
@@ -572,11 +1248,11 @@ pub const MatchaModel = struct {
             for (0..n_pl * 3) |q| dlm_neg[q] = -dlm_in[base_pl * 3 + q];
             const vhn = try a.alloc(f32, n_pl * 128);
             defer a.free(vhn);
-            self.linearForward(&db.vec1, dlm_neg, vhn, n_pl);
+            linearForwardCpu(&db.vec1, dlm_neg, vhn, n_pl);
             for (vhn) |*v| v.* = geluExact(v.*);
             const vec_neg_h = try a.alloc(f32, n_pl * H);
             defer a.free(vec_neg_h);
-            self.linearForward(&db.vec2, vhn, vec_neg_h, n_pl);
+            linearForwardCpu(&db.vec2, vhn, vec_neg_h, n_pl);
 
             var pli: usize = 0;
             for (l_lig..n) |p| {
@@ -597,13 +1273,12 @@ pub const MatchaModel = struct {
     fn runDiTBlock(
         self: *const MatchaModel,
         blk: *const DiTBlock,
-        seq: []f32, // [L, D]
+        seq: []f32,
         time_emb: *const [D]f32,
-        pair_emb: []f32, // [H, L, L]
+        pair_emb: []f32,
         seq_len: usize,
     ) !void {
         const a = self.allocator;
-        // 1. adaLN modulation: SiLU(time_emb) -> Linear(D -> 6D)
         var t_silu: [D]f32 = undefined;
         for (0..D) |i| t_silu[i] = silu(time_emb[i]);
         var mod_all: [6 * D]f32 = undefined;
@@ -615,7 +1290,6 @@ pub const MatchaModel = struct {
         const scale_mlp = mod_all[4 * D .. 5 * D];
         const gate_mlp = mod_all[5 * D .. 6 * D];
 
-        // 2. modulate(norm1(x))
         const tmp = try a.alloc(f32, seq_len * D);
         defer a.free(tmp);
         layerNormNoAffine(seq, tmp, seq_len, D, 1e-6);
@@ -624,70 +1298,58 @@ pub const MatchaModel = struct {
             for (0..D) |c| row[c] = row[c] * (1.0 + scale_msa[c]) + shift_msa[c];
         }
 
-        // 3. Q, K, V projections
         const q = try a.alloc(f32, seq_len * D);
         defer a.free(q);
         const k = try a.alloc(f32, seq_len * D);
         defer a.free(k);
         const v = try a.alloc(f32, seq_len * D);
         defer a.free(v);
-        self.linearForward(&blk.q_proj, tmp, q, seq_len);
-        self.linearForward(&blk.k_proj, tmp, k, seq_len);
-        self.linearForward(&blk.v_proj, tmp, v, seq_len);
+        linearForwardCpu(&blk.q_proj, tmp, q, seq_len);
+        linearForwardCpu(&blk.k_proj, tmp, k, seq_len);
+        linearForwardCpu(&blk.v_proj, tmp, v, seq_len);
 
-        // 4. Biased multi-head attention (Metal GPU or CPU)
         const attn_out = try a.alloc(f32, seq_len * D);
         defer a.free(attn_out);
-        var used_gpu = false;
-        if (self.metal) |mtl| {
-            if (seq_len >= 64) {
-                used_gpu = mtl.biasedMha(q, k, v, pair_emb, attn_out, seq_len, H, HD, self.use_qk_bias);
-            }
-        }
-        if (!used_gpu) {
-            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HD)));
-            const scores = try a.alloc(f32, seq_len);
-            defer a.free(scores);
-            @memset(attn_out, 0.0);
-            for (0..H) |h| {
-                const h_off = h * HD;
-                for (0..seq_len) |i| {
-                    const q_ptr = q[i * D + h_off ..][0..HD];
-                    const pb_row = pair_emb[(h * seq_len + i) * seq_len ..][0..seq_len];
-                    var row_max: f32 = -std.math.inf(f32);
-                    for (0..seq_len) |j| {
-                        const k_ptr = k[j * D + h_off ..][0..HD];
-                        const qk = dotSimd(q_ptr, k_ptr) * scale;
-                        const s = qk + pb_row[j];
-                        scores[j] = s;
-                        if (self.use_qk_bias) pb_row[j] += qk;
-                        if (s > row_max) row_max = s;
-                    }
-                    var sum_exp: f32 = 0.0;
-                    for (scores) |*s| {
-                        s.* = @exp(s.* - row_max);
-                        sum_exp += s.*;
-                    }
-                    const inv_sum = 1.0 / sum_exp;
-                    const o_ptr = attn_out[i * D + h_off ..][0..HD];
-                    for (0..seq_len) |j| {
-                        const w = scores[j] * inv_sum;
-                        const v_ptr = v[j * D + h_off ..][0..HD];
-                        for (0..HD) |d| o_ptr[d] += w * v_ptr[d];
-                    }
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HD)));
+        const scores = try a.alloc(f32, seq_len);
+        defer a.free(scores);
+        @memset(attn_out, 0.0);
+        for (0..H) |h| {
+            const h_off = h * HD;
+            for (0..seq_len) |i| {
+                const q_ptr = q[i * D + h_off ..][0..HD];
+                const pb_row = pair_emb[(h * seq_len + i) * seq_len ..][0..seq_len];
+                var row_max: f32 = -std.math.inf(f32);
+                for (0..seq_len) |j| {
+                    const k_ptr = k[j * D + h_off ..][0..HD];
+                    const qk = dotSimd(q_ptr, k_ptr) * scale;
+                    const s = qk + pb_row[j];
+                    scores[j] = s;
+                    if (self.use_qk_bias) pb_row[j] += qk;
+                    if (s > row_max) row_max = s;
+                }
+                var sum_exp: f32 = 0.0;
+                for (scores) |*s| {
+                    s.* = @exp(s.* - row_max);
+                    sum_exp += s.*;
+                }
+                const inv_sum = 1.0 / sum_exp;
+                const o_ptr = attn_out[i * D + h_off ..][0..HD];
+                for (0..seq_len) |j| {
+                    const w = scores[j] * inv_sum;
+                    const v_ptr = v[j * D + h_off ..][0..HD];
+                    for (0..HD) |d| o_ptr[d] += w * v_ptr[d];
                 }
             }
         }
 
-        // 5. out_proj + residual gate_msa
-        self.linearForward(&blk.out_proj, attn_out, tmp, seq_len);
+        linearForwardCpu(&blk.out_proj, attn_out, tmp, seq_len);
         for (0..seq_len) |i| {
             const sr = seq[i * D .. (i + 1) * D];
             const tr = tmp[i * D .. (i + 1) * D];
             for (0..D) |c| sr[c] += gate_msa[c] * tr[c];
         }
 
-        // 6. modulate(norm2(x)) -> MLP (GELU tanh) -> residual gate_mlp
         layerNormNoAffine(seq, tmp, seq_len, D, 1e-6);
         for (0..seq_len) |i| {
             const row = tmp[i * D .. (i + 1) * D];
@@ -695,9 +1357,9 @@ pub const MatchaModel = struct {
         }
         const h_mlp = try a.alloc(f32, seq_len * MLP_D);
         defer a.free(h_mlp);
-        self.linearForward(&blk.mlp0, tmp, h_mlp, seq_len);
+        linearForwardCpu(&blk.mlp0, tmp, h_mlp, seq_len);
         for (h_mlp) |*val| val.* = geluTanh(val.*);
-        self.linearForward(&blk.mlp2, h_mlp, tmp, seq_len);
+        linearForwardCpu(&blk.mlp2, h_mlp, tmp, seq_len);
         for (0..seq_len) |i| {
             const sr = seq[i * D .. (i + 1) * D];
             const tr = tmp[i * D .. (i + 1) * D];
@@ -706,8 +1368,6 @@ pub const MatchaModel = struct {
     }
 
     fn applyRope(vec: []f32, inv_freq: []const f32, seq_len: usize) void {
-        // HF EsmSelfAttention RotaryEmbedding:
-        // half = HD/2 = 20; cos/sin repeated [0..20, 0..20]; rotate_half(x) = [-x[20..40], x[0..20]]
         const half = HD / 2;
         for (0..seq_len) |pos| {
             const pf: f32 = @floatFromInt(pos);
@@ -729,15 +1389,14 @@ pub const MatchaModel = struct {
     fn predictTorsions(
         self: *const MatchaModel,
         lig_feat: *const feat_mod.LigFeatures,
-        lig_pos: []const Vec3f, // [n_lig]
-        lig_atom_seq: []const f32, // [n_lig * D] (after stripping 2 CLS tokens)
+        lig_pos: []const Vec3f,
+        lig_atom_seq: []const f32,
     ) ![]f32 {
         const a = self.allocator;
         const nb = lig_feat.nRotBonds();
         if (nb == 0) return try a.alloc(f32, 0);
         const n_lig = lig_feat.n_atoms;
 
-        // 1. torsion_vector_encoding(pos[u] - pos[v])
         const rot_vecs = try a.alloc(f32, nb * 3);
         defer a.free(rot_vecs);
         for (lig_feat.rot_bonds, 0..) |rb, bi| {
@@ -755,7 +1414,6 @@ pub const MatchaModel = struct {
         defer a.free(tor_in);
         linearForwardCpu(&self.tor_vec2, tor_h, tor_in, nb);
 
-        // 2. Add mean-pooled rotated-fragment embeddings
         for (0..nb) |bi| {
             const mask = lig_feat.mask_rotate[bi * n_lig .. (bi + 1) * n_lig];
             var cnt: f32 = 0.0;
@@ -772,7 +1430,6 @@ pub const MatchaModel = struct {
             }
         }
 
-        // 3. 2-layer Pre-LN EsmEncoder with RoPE
         const tmp = try a.alloc(f32, nb * D);
         defer a.free(tmp);
         const q = try a.alloc(f32, nb * D);
@@ -790,7 +1447,6 @@ pub const MatchaModel = struct {
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HD)));
 
         for (&self.tor_layers) |*layer| {
-            // Self-attention (Pre-LN)
             layerNormAffine(tor_in, tmp, &layer.attn_ln, nb, D, 1e-5);
             linearForwardCpu(&layer.q, tmp, q, nb);
             linearForwardCpu(&layer.k, tmp, k, nb);
@@ -827,7 +1483,6 @@ pub const MatchaModel = struct {
             linearForwardCpu(&layer.out_dense, attn_out, tmp, nb);
             for (0..nb * D) |i| tor_in[i] += tmp[i];
 
-            // FFN (Pre-LN)
             layerNormAffine(tor_in, tmp, &layer.ffn_ln, nb, D, 1e-5);
             linearForwardCpu(&layer.inter_dense, tmp, ffn_h, nb);
             for (ffn_h) |*val| val.* = geluExact(val.*);
@@ -835,10 +1490,7 @@ pub const MatchaModel = struct {
             for (0..nb * D) |i| tor_in[i] += tmp[i];
         }
 
-        // emb_layer_norm_after
         layerNormAffine(tor_in, tmp, &self.tor_ln_after, nb, D, 1e-5);
-
-        // tor_head (timm.Mlp: exact GELU)
         const head_h = try a.alloc(f32, nb * D);
         defer a.free(head_h);
         linearForwardCpu(&self.tor_fc1, tmp, head_h, nb);
@@ -848,14 +1500,31 @@ pub const MatchaModel = struct {
         return out_tor;
     }
 
-    /// Single Matcha forward pass on a single protein-ligand complex (centered coordinates).
+    /// Single Matcha forward pass (automatically dispatches to GPU-resident single-CB Metal when enabled).
     pub fn forwardStep(
+        self: *MatchaModel,
+        lig_feat: *const feat_mod.LigFeatures,
+        lig_pos: []const Vec3f,
+        prot_ca_pos: []const Vec3f,
+        prot_aa_tokens: []const u8,
+        prot_esm_emb: []const f32,
+        t: f32,
+    ) !ForwardOutput {
+        if (self.gpu_weights != null) {
+            if (self.prepareGpuStatic(lig_feat, prot_ca_pos, prot_aa_tokens, prot_esm_emb)) {
+                return try self.forwardStepGpuPrepared(lig_feat, lig_pos, prot_ca_pos.len, t);
+            }
+        }
+        return try self.forwardStepCpu(lig_feat, lig_pos, prot_ca_pos, prot_aa_tokens, prot_esm_emb, t);
+    }
+
+    pub fn forwardStepCpu(
         self: *const MatchaModel,
         lig_feat: *const feat_mod.LigFeatures,
-        lig_pos: []const Vec3f, // [n_lig]
-        prot_ca_pos: []const Vec3f, // [n_prot]
-        prot_aa_tokens: []const u8, // [n_prot]
-        prot_esm_emb: []const f32, // [n_prot * 480]
+        lig_pos: []const Vec3f,
+        prot_ca_pos: []const Vec3f,
+        prot_aa_tokens: []const u8,
+        prot_esm_emb: []const f32,
         t: f32,
     ) !ForwardOutput {
         const a = self.allocator;
@@ -864,11 +1533,9 @@ pub const MatchaModel = struct {
         const n_lig_cls = n_lig + 2;
         const n_total = n_lig_cls + n_prot;
 
-        // 1. Time embedding
         var time_emb: [D]f32 = undefined;
         self.computeTimestepEmb(t, &time_emb);
 
-        // 2. Ligand atom encoder + 2 CLS tokens
         const lig_seq = try a.alloc(f32, n_lig_cls * D);
         defer a.free(lig_seq);
         @memcpy(lig_seq[0..D], self.cls_token_tr);
@@ -884,7 +1551,6 @@ pub const MatchaModel = struct {
             }
         }
 
-        // Ligand positions including 2 CLS tokens at ligand centroid
         var lig_center: Vec3f = .{ 0, 0, 0 };
         for (lig_pos) |p| {
             lig_center[0] += p[0];
@@ -900,12 +1566,10 @@ pub const MatchaModel = struct {
         lig_pos_cls[1] = lig_center;
         @memcpy(lig_pos_cls[2..], lig_pos);
 
-        // Ligand token 0 slice for DistanceBias
         const lig_tok0 = try a.alloc(u32, n_lig);
         defer a.free(lig_tok0);
         for (0..n_lig) |i| lig_tok0[i] = lig_feat.x[i * 16];
 
-        // 3. Ligand distance bias + 2 ligand DiT blocks
         const lig_pair = try a.alloc(f32, H * n_lig_cls * n_lig_cls);
         defer a.free(lig_pair);
         try self.computeDistanceBias(&self.lig_dist, lig_pos_cls, lig_tok0, null, lig_pair);
@@ -914,17 +1578,15 @@ pub const MatchaModel = struct {
         }
         try self.addCoordPosEncoding(lig_pos_cls, lig_seq);
 
-        // 4. Protein embedder (480 -> 480 -> GELU -> 320) + coord pos encoding
         const prot_h = try a.alloc(f32, n_prot * LLM_D);
         defer a.free(prot_h);
-        self.linearForward(&self.prot_fc1, prot_esm_emb, prot_h, n_prot);
+        linearForwardCpu(&self.prot_fc1, prot_esm_emb, prot_h, n_prot);
         for (prot_h) |*v| v.* = geluExact(v.*);
         const prot_seq = try a.alloc(f32, n_prot * D);
         defer a.free(prot_seq);
-        self.linearForward(&self.prot_fc2, prot_h, prot_seq, n_prot);
+        linearForwardCpu(&self.prot_fc2, prot_h, prot_seq, n_prot);
         try self.addCoordPosEncoding(prot_ca_pos, prot_seq);
 
-        // 5. Concatenate ligand + protein sequences and positions
         const seq = try a.alloc(f32, n_total * D);
         defer a.free(seq);
         @memcpy(seq[0 .. n_lig_cls * D], lig_seq);
@@ -935,7 +1597,6 @@ pub const MatchaModel = struct {
         @memcpy(pos[0..n_lig_cls], lig_pos_cls);
         @memcpy(pos[n_lig_cls..], prot_ca_pos);
 
-        // 6. Complex distance bias + 12 complex DiT blocks
         const cplx_pair = try a.alloc(f32, H * n_total * n_total);
         defer a.free(cplx_pair);
         try self.computeDistanceBias(&self.cplx_dist, pos, lig_tok0, prot_aa_tokens, cplx_pair);
@@ -943,7 +1604,6 @@ pub const MatchaModel = struct {
             try self.runDiTBlock(blk, seq, &time_emb, cplx_pair, n_total);
         }
 
-        // 7. Translation & rotation heads (timm.Mlp: exact GELU)
         var head_h: [D]f32 = undefined;
         var v_tr: Vec3f = undefined;
         var v_rot: Vec3f = undefined;
@@ -956,7 +1616,6 @@ pub const MatchaModel = struct {
         for (&head_h) |*v| v.* = geluExact(v.*);
         linearForwardCpu(&self.rot_fc2, &head_h, &v_rot, 1);
 
-        // 8. Torsion decoder
         const v_tor = try self.predictTorsions(lig_feat, lig_pos, seq[2 * D .. n_lig_cls * D]);
 
         return .{
@@ -977,8 +1636,6 @@ pub fn expmSO3(omega: Vec3f, dt: f32) [9]f32 {
     const oz = omega[2] / denom;
     const s = @sin(theta * dt);
     const omc = 1.0 - @cos(theta * dt);
-    // Omega_normalized = [[0, -oz, oy], [oz, 0, -ox], [-oy, ox, 0]]
-    // Omega_normalized^2:
     const k00 = -(oy * oy + oz * oz);
     const k01 = ox * oy;
     const k02 = ox * oz;
@@ -1072,11 +1729,12 @@ pub fn applyTrRotInplace(pos: []Vec3f, tr: Vec3f, rot: [9]f32) void {
 }
 
 /// Integrate one Matcha stage via Euler ODE (`num_steps`, default 10) matching `matcha/utils/inference.py`.
+/// Uploads static complex tensors to GPU once per stage when Metal is enabled.
 pub fn runEulerStage(
     allocator: Allocator,
-    model: *const MatchaModel,
+    model: *MatchaModel,
     lig_feat: *const feat_mod.LigFeatures,
-    pos: []Vec3f, // mutated in-place (in protein-centered frame)
+    pos: []Vec3f,
     prot_ca_pos: []const Vec3f,
     prot_aa_tokens: []const u8,
     prot_esm_emb: []const f32,
@@ -1088,8 +1746,14 @@ pub fn runEulerStage(
     const tor_step = try allocator.alloc(f32, lig_feat.nRotBonds());
     defer allocator.free(tor_step);
 
+    const use_gpu = model.gpu_weights != null and
+        model.prepareGpuStatic(lig_feat, prot_ca_pos, prot_aa_tokens, prot_esm_emb);
+
     for (0..num_steps) |_| {
-        const out = try model.forwardStep(lig_feat, pos, prot_ca_pos, prot_aa_tokens, prot_esm_emb, t);
+        const out = if (use_gpu)
+            try model.forwardStepGpuPrepared(lig_feat, pos, prot_ca_pos.len, t)
+        else
+            try model.forwardStepCpu(lig_feat, pos, prot_ca_pos, prot_aa_tokens, prot_esm_emb, t);
         defer allocator.free(out.v_tor);
 
         tr = .{ tr[0] + h * out.v_tr[0], tr[1] + h * out.v_tr[1], tr[2] + h * out.v_tr[2] };
@@ -1108,7 +1772,6 @@ test "expmSO3 identity and orthogonality" {
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), r0[0], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), r0[1], 1e-5);
     const r1 = expmSO3(.{ 0.3, -0.7, 1.1 }, 0.1);
-    // R^T R == I
     for (0..3) |i| {
         for (0..3) |j| {
             var s: f32 = 0;
