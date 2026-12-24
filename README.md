@@ -27,7 +27,7 @@ Pure-Zig (`0.17.1`) molecular docking suite combining:
 
 ## Build
 
-Requires Zig `0.17.1` and sibling repo `../zchem`.
+Requires Zig `0.17.1` (`build.zig.zon` fetches the pinned public [`N283T/zchem`](https://github.com/N283T/zchem) dependency automatically). **Platform focus:** GPU acceleration and kernel tuning currently prioritize **macOS / Apple Silicon (Metal)**; the CPU backend runs cross-platform.
 
 ```bash
 zig build -Doptimize=ReleaseFast
