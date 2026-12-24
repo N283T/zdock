@@ -1,0 +1,10 @@
+.{
+    .name = .zdock,
+    .version = "0.1.0",
+    .fingerprint = 0x163f638e03a32816,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zchem = .{ .path = "../zchem" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "scripts", "README.md" },
+}
