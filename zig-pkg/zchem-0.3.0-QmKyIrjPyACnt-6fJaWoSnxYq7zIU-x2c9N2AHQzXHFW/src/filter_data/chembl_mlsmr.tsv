@@ -1,0 +1,116 @@
+anhydride	0	C(=O)OC(=O)
+pentafluorophenyl ester	0	C(=O)Oc1c(F)c(F)c(F)c(F)c1(F)
+p-nitrophenyl ester	0	C(=O)Oc1ccc([N+]([O-])=O)cc1
+any carbazide	0	O=*N=[N+]=[N-]
+HOBT ester	0	C(=O)Onnn
+aromatic azide	0	cN=[N+]=[N-]
+imine2	0	[#6,#8,#16]-[CH1]=[NH1]
+sulfonyl cyanide	0	S(=O)(=O)C#N
+azocyanamide	0	[N;R0]=[N;R0]C#N
+cyanohydrin	0	N#CC[OH]
+acyl cyanide	0	N#CC(=O)
+acid halide	0	[S,C](=[O,S])[F,Br,Cl,I]
+chloramidine	0	[Cl]C([C&R0])=N
+P/S halide	0	[P,S][F,Cl,Br,I]
+quaternary	0	[C+,Cl+,I+,P+,S+]
+unacceptable atoms	0	[!#6;!#7;!#8;!#16;!#1;!#3;!#9;!#11;!#12;!#15;!#17;!#19;!#20;!#30;!#35]
+triacyloxime	0	C(=O)N(C(=O))OC(=O)
+b-carbonyl quaternary nitrogen	0	C(=O)CC[N+,n+]
+benzylic quaternary nitrogen	0	cC[N+]
+phosphorane	0	C=P
+Lawesson reagent derivatives	0	P(=S)(S)S
+cyanophosphonate	0	P(OCC)(OCC)(=O)C#N
+sulfonate	0	COS(=O)(=O)[C,c]
+Heteroaryl sulfonate	0	a-S(=O)(=O)-O[$([a&!#6]),$(c[a&!#6]),$(cc[a&!#6]),$(ccc[a&!#6]),$(cccc[a&!#6]),$(ccccc[a&!#6])]
+sulfate ester	0	COS(=O)O[C,c]
+triflate	0	OS(=O)(=O)C(F)(F)F
+polyacidic	0	[C,S,P](=O)[OH].[C,S,P](=O)[OH].[C,S,P](=O)[OH].[C,S,P](=O)[OH]
+Sulfonic acid	0	[OH]-S(=O)(=O)-*
+thiol	0	[SH]
+benzhydrol	0	[OH1]-C(-c1ccccc1)c2ccccc2
+dihydroxybenzene	0	[OH1]c1ccc([OH1])cc1
+2,3,4trihydroxyphenyl	0	c([OH])c([OH])c([OH])
+2,4,5trihydroxyphenyl	0	c([OH])c([OH])cc([OH])
+allene	0	*=C=*
+Azide	0	N=N=N
+azoalkanal	0	[N;R0]=[N;R0]CC=O
+hydrazothiourea	0	N=NC(=S)N
+Azo	0	N=N
+aldehyde	0	[#6]-[CH1]=O
+hemiacetal	0	[#6]-O[CH1](-[#6])[OH1]
+acetal	0	[#6]-O[CH1](-[#6])O-[#6]
+Ketone	0	[#6]-C(=O)-[#6]
+Ester	0	[#6]-C(=O)O-[#6]
+imine 1	0	[#6,#8,#16]-C(=[NH1])[#6,#8,#16]
+Imine 3	0	C=[NH]
+thioketone	0	CC(=S)C
+thioester	0	C[O,S;R0][C;R0](=S)
+thionoester	0	COC(=S)C
+thioamide	0	CC(=S)N
+thiourea	0	NC(=S)N
+nitroso	0	[N&D2](=O)
+long chain hydrocarbon	0	[CD2;R0][CD2;R0][CD2;R0][CD2;R0][CD2;R0][CD2;R0]
+Long aliphatic chain	0	[N,C,S,O]-&!@[N,C,S,O]-&!@[N,C,S,O]-&!@[N,C,S,O]-&!@[N,C,S,O]-&!@[N,C,S,O]-&!@[N,C,S,O]
+Unbranched chain	0	[$([A&D2]),$([A&D1])]!@[A&D2]!@[A&D2]!@[A&D2]!@[A&D2]!@[$([A&D2]),$([A&D1])]
+polyene	0	C=CC=CC=CC=C
+Dye 25	0	acC=&!@Cca
+isonitrile	0	[N+]#[C-]
+thiocyanate	0	SC#N
+cyanamide	0	N[CH2]C#N
+Dye 16 (1)	0	c([N+](=O)[O-])
+nitro aromatic 2+	0	a-[N+](=O)[O-].a-[N+](=O)[O-]
+Dye 29	0	O=[N+](-[O-])-caac-[$(N(C)C),$([NH]C),$([NH2])]
+Dye 1 (1)	0	c1cccc(C(=O)[C,c]([#7])=,:[C,c]([#7])C2(=O))c12
+Dye 7	0	N=C1[#6]:,=[#6]C(=[C,N])[#6]:,=[#6]1
+Dye 11	0	*=,:[#6]C([#6]=,:*)[#6]=,:*
+Dye 9	0	ac-*=&!@*-&!@C(=O)-&!@ca
+Dye 32	0	c1cccc2C(=O)C(C:,=*)C(=O)c12
+Dye 6	0	c12cccc(C(=O)C(ca)C(=O)3)c2c3ccc1
+Dye 22	0	NS(=O)(=O)c1cccc([#7])c1
+Dye 2	0	OCccCO
+Dye 26	0	c1ccccc1-n2nnnc2[CH2]*
+alkyl halide	0	[Br,Cl,I][CX4,CH,CH2,CH3]
+Perhalo_ketone	0	O=CC(-[F,Cl,Br,I])([F,Cl,Br,I])-[F,Cl,Br,I]
+Beta halo carbonyl	0	O=CCC[F,Cl,Br,I]
+4-halopyridine	0	[F,Cl,Br][c]1:[c,n]:[c,n]:[n]:[c,n]:[c,n]1
+2-halopyridine	0	[F,Cl,Br][c]1:[c,n]:[c,n]:[c,n]:[c,n]:[n]1
+Hetero_hetero	0	*[N,S,O]-&!@[N,S,O][#6]
+peroxide	0	OO
+disulfide	0	SS
+hydrazine	0	[#6]-[NH]-[NH]-[#6]
+acyl hydrazine	0	[N;R0][N;R0]C(=O)
+vinyl michael acceptor1	0	[#6]-[CH1]=C-C(=O)[#6,#7,#8]
+vinyl michael acceptor2	0	[CH2]=C-C(=O)[#6,#7,#8]
+michael acceptor 5	0	N#CC(=C)C#N
+Michael acceptor 6	0	[#6,#7]-&!@[#6](=&!@[CH])-&!@C(=O)-&!@[C,N,O,S]
+alkynyl michael acceptor1	0	[#6]-C#CC(=O)[#6,#7,#8]
+alkynyl michael acceptor2	0	[CH1]#CC(=O)-[#6,#7,#8]
+nitroalkane	0	C[N+](=O)[O-]
+crown ether	0	[O;R1][C;R1][C;R1][O;R1][C;R1][C;R1][O;R1]
+nitrate	0	[#6]-O-[N+](=O)[O-]
+Oxalyl	0	O=C-&!@C=O
+Dipeptide	0	*-C(=O)-&!@[NH]-C-&!@C(=O)-&!@[NH]-*
+quaternary nitroxy	0	C[N+](-[O-])(C)C
+Triphenylphosphine	0	a-P(-a)-a
+Phosphoric acid	0	[OH]-P(=O)(-O)-*
+Phosphoric ester	0	COP(=O)(-*)O
+di/triphosphate	0	P(=O)([OH])OP(=O)[OH]
+tri phosphoric esters	0	[#6]OP(=O)(*)O[#6].[#6]OP(=O)(*)O[#6].[#6]OP(=O)(*)O[#6]
+phosphoramide	0	NP(=O)(N)N
+Phenalene	0	c1(c)c2c(c)cccc2ccc1
+(poly(azo(anthracene))	0	c12:[c,n]:[c,n]:[c,n]:[c,n]:c1[c,n]c3:[c,n]:[c,n]:[c,n]:[c,n]:c3[c,n]2
+(poly(azo(phenanthrene))	0	c12:[c,n]:[c,n]:[c,n]:[c,n]:c1:[c,n]:[c,n]:c3:[c,n]:[c,n]:[c,n]:[c,n]:c23
+Dye 31	0	a1aaac2ac3acac4aaac(c34)c12
+Dye 4	0	c12ccccc1C(=O)c3ccccc3C2=O
+Dye 8	0	c12cccc(C(=O)N(-&!@C)C(=O)3)c2c3ccc1
+epoxide, aziridine, thioepoxide	0	C1[O,S,N]C1
+propiolactone	0	C1(=O)OCC1
+b-lactam	0	N1CCC1=O
+cycloheximide	0	O=C1CCCC(N1)=O
+aromatic Sulfonic ester	0	[#6,#7]-S(=O)(=O)Oc
+quinone	0	[$([o,n]=c1ccc(=[o,n])cc1),$([O,N]=C1C=CC(=[O,N])C=C1),$([O,N]=C1[#6]:,=[#6]C(=[O,N])[#6]:,=[#6]1)]
+saponin	0	O1CCCCC1OC2CCC3CCCCC3C2
+monensin	0	O1CCCCC1C2CCCO2
+squalestatin	0	C12OCCC(O1)CC2
+cyanidin	0	[OH]c1cc([OH])cc2=[O+]C(=C([OH])Cc21)c3cc([OH])c([OH])cc3
+cytochalasin	0	O=C1NCC2CCCCC21

@@ -1,0 +1,55 @@
+R1 Reactive alkyl halides	0	[Br,Cl,I][CX4;CH,CH2]
+R2 Acid halides	0	[S,C](=[O,S])[F,Br,Cl,I]
+R3 Carbazides	0	O=CN=[N+]=[N-]
+R4 Sulphate esters	0	COS(=O)O[C,c]
+R5 Sulphonates	0	COS(=O)(=O)[C,c]
+R6 Acid anhydrides	0	C(=O)OC(=O)
+R7 Peroxides	0	OO
+R8 Pentafluorophenyl esters	0	C(=O)Oc1c(F)c(F)c(F)c(F)c1(F)
+R9 Paranitrophenyl esters	0	C(=O)Oc1ccc(N(=O)~[OX1])cc1
+R10 esters of HOBT	0	C(=O)Onnn
+R11 Isocyanates & Isothiocyanates	0	N=C=[S,O]
+R12 Triflates	0	OS(=O)(=O)C(F)(F)F
+R13 lawesson's reagent and derivatives	0	P(=S)(S)S
+R14 phosphoramides	0	NP(=O)(N)N
+R15 Aromatic azides	0	cN=[N+]=[N-]
+R16 beta carbonyl quaternary Nitrogen	0	C(=O)C[N+,n+]
+R17 acylhydrazide	0	[N;R0][N;R0]C(=O)
+R18 Quaternary C, Cl, I, P or S	0	[C+,Cl+,I+,P+,S+]
+R19 Phosphoranes	0	C=P
+R20 Chloramidines	0	[Cl]C([C&R0])=N
+R21 Nitroso	0	[N&D2](=O)
+R22 P/S Halides	0	[P,S][Cl,Br,F,I]
+R23 Carbodiimide	0	N=C=N
+R24 Isonitrile	0	[N+]#[C-]
+R25 Triacyloximes	0	C(=O)N(C(=O))OC(=O)
+R26 Cyanohydrins	0	N#CC[OH]
+R27 Acyl cyanides	0	N#CC(=O)
+R28 Sulfonyl cyanides	0	S(=O)(=O)C#N
+R29 Cyanophosphonates	0	P(OCC)(OCC)(=O)C#N
+R30 Azocyanamides	0	[N;R0]=[N;R0]C#N
+R31 Azoalkanals	0	[N;R0]=[N;R0]CC=O
+I1 Aliphatic methylene chains 7 or more long	0	[CD2;R0][CD2;R0][CD2;R0][CD2;R0][CD2;R0][CD2;R0][CD2;R0]
+I2 Compounds with 4 or more acidic groups	0	[C,S,P](=O)[OH].[C,S,P](=O)[OH].[C,S,P](=O)[OH].[C,S,P](=O)[OH]
+I3 Crown ethers	0	[O;R1][C;R1][C;R1][O;R1][C;R1][C;R1][O;R1]
+I4 Disulphides	0	SS
+I5 Thiols	0	[SH]
+I6 Epoxides, Thioepoxides, Aziridines	0	C1[O,S,N]C1
+I7 2,4,5 trihydroxyphenyl	0	c([OH])c([OH])c([OH])
+I8 2,3,4 trihydroxyphenyl	0	c([OH])c([OH])cc([OH])
+I9 Hydrazothiourea	0	N=NC(=S)N
+I10 Thiocyanate	0	SC#N
+I11 Benzylic quaternary Nitrogen	0	cC[N+]
+I12 Thioesters	0	C[O,S;R0][C;R0](=S)
+I13 Cyanamides	0	N[CH2]C#N
+I14 Four membered lactones	0	C1(=O)OCC1
+I15 Di and Triphosphates	0	P(=O)([OH])OP(=O)[OH]
+I16 Betalactams	0	N1CCC1=O
+N1 Quinones	0	O=C1[#6]~[#6]C(=O)[#6]~[#6]1
+N2 Polyenes	0	C=CC=CC=CC=C
+N3 Saponin derivatives	0	O1CCCCC1OC2CCC3CCCCC3C2
+N4 Cytochalasin derivatives	0	O=C1NCC2CCCCC21
+N5 Cycloheximide derivatives	0	O=C1CCCC(N1)=O
+N6 Monensin derivatives	0	O1CCCCC1C2CCCO2
+N7 Cyanidin derivatives	0	[OH]c1cc([OH])cc2=[O+]C(=C([OH])Cc21)c3cc([OH])c([OH])cc3
+N8 Squalestatin derivatives	0	C12OCCC(O1)CC2

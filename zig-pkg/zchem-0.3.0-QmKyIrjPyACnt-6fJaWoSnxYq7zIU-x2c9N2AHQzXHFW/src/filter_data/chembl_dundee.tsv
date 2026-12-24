@@ -1,0 +1,105 @@
+> 2 ester groups	0	C(=O)O[C,H1].C(=O)O[C,H1].C(=O)O[C,H1]
+2-halo pyridine	0	n1c([F,Cl,Br,I])cccc1
+acid halide	0	C(=O)[Cl,Br,I,F]
+acyclic C=C-O	0	C=[C!r]O
+acyl cyanide	0	N#CC(=O)
+acyl hydrazine	0	C(=O)N[NH2]
+aldehyde	0	[CH1](=O)
+Aliphatic long chain	0	[R0;D2][R0;D2][R0;D2][R0;D2]
+alkyl halide	0	[CX4][Cl,Br,I]
+amidotetrazole	0	c1nnnn1C=O
+aniline	0	c1cc([NH2])ccc1
+azepane	0	[CH2R2]1N[CH2R2][CH2R2][CH2R2][CH2R2][CH2R2]1
+Azido group	0	N=[N+]=[N-]
+Azo group	0	N#N
+azocane	0	[CH2R2]1N[CH2R2][CH2R2][CH2R2][CH2R2][CH2R2][CH2R2]1
+benzidine	0	[cR2]1[cR2][cR2]([Nv3X3,Nv4X4])[cR2][cR2][cR2]1[cR2]2[cR2][cR2][cR2]([Nv3X3,Nv4X4])[cR2][cR2]2
+beta-keto/anhydride	0	[C,c](=O)[CX4,CR0X3,O][C,c](=O)
+biotin analogue	0	C12C(NC(N1)=O)CSC2
+Carbocation/anion	0	[C+,c+,C-,c-]
+catechol	0	c1c([OH])c([OH,NH2,NH])ccc1
+charged oxygen or sulfur atoms	0	[O+,o+,S+,s+]
+chinone	0	C1(=[O,N])C=CC(=[O,N])C=C1
+chinone	0	C1(=[O,N])C(=[O,N])C=CC=C1
+conjugated nitrile group	0	C=[C!r]C#N
+crown ether	0	[OR2,NR2]@[CR2]@[CR2]@[OR2,NR2]@[CR2]@[CR2]@[OR2,NR2]
+cumarine	0	c1ccc2c(c1)ccc(=O)o2
+cyanamide	0	N[CH2]C#N
+cyanate/aminonitrile/thiocyanate	0	[N,O,S]C#N
+cyanohydrins	0	N#CC[OH]
+cycloheptane	0	[CR2]1[CR2][CR2][CR2][CR2][CR2][CR2]1
+cycloheptane	0	[CR2]1[CR2][CR2]cc[CR2][CR2]1
+cyclooctane	0	[CR2]1[CR2][CR2][CR2][CR2][CR2][CR2][CR2]1
+cyclooctane	0	[CR2]1[CR2][CR2]cc[CR2][CR2][CR2]1
+diaminobenzene	0	[cR2]1[cR2]c([N+0X3R0,nX3R0])c([N+0X3R0,nX3R0])[cR2][cR2]1
+diaminobenzene	0	[cR2]1[cR2]c([N+0X3R0,nX3R0])[cR2]c([N+0X3R0,nX3R0])[cR2]1
+diaminobenzene	0	[cR2]1[cR2]c([N+0X3R0,nX3R0])[cR2][cR2]c1([N+0X3R0,nX3R0])
+diazo group	0	[N!R]=[N!R]
+diketo group	0	[C,c](=O)[C,c](=O)
+disulphide	0	SS
+enamine	0	[CX2R0][NX3R0]
+ester of HOBT	0	C(=O)Onnn
+four member lactones	0	C1(=O)OCC1
+halogenated ring	0	c1cc([Cl,Br,I,F])cc([Cl,Br,I,F])c1[Cl,Br,I,F]
+halogenated ring	0	c1ccc([Cl,Br,I,F])c([Cl,Br,I,F])c1[Cl,Br,I,F]
+heavy metal	0	[Hg,Fe,As,Sb,Zn,Se,se,Te,B,Si]
+het-C-het not in ring	0	[NX3R0,NX4R0,OR0,SX2R0][CX4][NX3R0,NX4R0,OR0,SX2R0]
+hydantoin	0	C1NC(=O)NC(=O)1
+hydrazine	0	N[NH2]
+hydroquinone	0	[OH]c1ccc([OH,NH2,NH])cc1
+hydroxamic acid	0	C(=O)N[OH]
+imine	0	C=[N!R]
+imine	0	N=[CR0][N,n,O,S]
+iodine	0	I
+isocyanate	0	N=C=O
+isolated alkene	0	[$([CH2]),$([CH][CX4]),$(C([CX4])[CX4])]=[$([CH2]),$([CH][CX4]),$(C([CX4])[CX4])]
+ketene	0	C=C=O
+methylidene-1,3-dithiole	0	S1C=CSC1=S
+Michael acceptor	0	C=!@CC=[O,S]
+Michael acceptor	0	[$([CH]),$(CC)]#CC(=O)[C,c]
+Michael acceptor	0	[$([CH]),$(CC)]#CS(=O)(=O)[C,c]
+Michael acceptor	0	C=C(C=O)C=O
+Michael acceptor	0	[$([CH]),$(CC)]#CC(=O)O[C,c]
+N oxide	0	[NX2,nX3][OX1]
+N-acyl-2-amino-5-mercapto-1,3,4-thiadiazole	0	s1c(S)nnc1NC=O
+N-C-halo	0	NC[F,Cl,Br,I]
+N-halo	0	[NX3,NX4][F,Cl,Br,I]
+N-hydroxyl pyridine	0	n[OH]
+nitro group	0	[N+](=O)[O-]
+N-nitroso	0	[#7]-N=O
+oxime	0	[C,c]=N[OH]
+oxime	0	[C,c]=NOC=O
+Oxygen-nitrogen single bond	0	[OR0,NR0][OR0,NR0]
+perfluorinated chain	0	[CX4](F)(F)[CX4](F)F
+peroxide	0	OO
+phenol ester	0	c1ccccc1OC(=O)[#6]
+phenyl carbonate	0	c1ccccc1OC(=O)O
+phosphor	0	P
+phthalimide	0	[cR,CR]~C(=O)NC(=O)~[cR,CR]
+Polycyclic aromatic hydrocarbon	0	a1aa2a3a(a1)A=AA=A3=AA=A2
+Polycyclic aromatic hydrocarbon	0	a21aa3a(aa1aaaa2)aaaa3
+Polycyclic aromatic hydrocarbon	0	a31a(a2a(aa1)aaaa2)aaaa3
+polyene	0	[CR0]=[CR0][CR0]=[CR0]
+quaternary nitrogen	0	[s,S,c,C,n,N,o,O]~[nX3+,NX3+](~[s,S,c,C,n,N])~[s,S,c,C,n,N]
+quaternary nitrogen	0	[s,S,c,C,n,N,o,O]~[n+,N+](~[s,S,c,C,n,N,o,O])(~[s,S,c,C,n,N,o,O])~[s,S,c,C,n,N,o,O]
+quaternary nitrogen	0	[*]=[N+]=[*]
+saponine derivative	0	O1CCCCC1OC2CCC3CCCCC3C2
+silicon halogen	0	[Si][F,Cl,Br,I]
+stilbene	0	c1ccccc1C=Cc2ccccc2
+sulfinic acid	0	[SX3](=O)[O-,OH]
+Sulfonic acid	0	[C,c]S(=O)(=O)O[C,c]
+Sulfonic acid	0	S(=O)(=O)[O-,OH]
+sulfonyl cyanide	0	S(=O)(=O)C#N
+sulfur oxygen single bond	0	[SX2]O
+sulphate	0	OS(=O)(=O)[O-]
+Sulphur-nitrogen single bond	0	[SX2H0][N]
+Thiobenzothiazole	0	c12ccccc1(SC(S)=N2)
+thiobenzothiazole	0	c12ccccc1(SC(=S)N2)
+Thiocarbonyl group	0	[C,c]=S
+thioester	0	SC=O
+thiol	0	[S-]
+thiol	0	[SH]
+Three-membered heterocycle	0	*1[O,S,N]*1
+triflate	0	OS(=O)(=O)C(F)(F)F
+triphenyl methylsilyl	0	[SiR0,CR0](c1ccccc1)(c2ccccc2)(c3ccccc3)
+triple bond	0	C#C

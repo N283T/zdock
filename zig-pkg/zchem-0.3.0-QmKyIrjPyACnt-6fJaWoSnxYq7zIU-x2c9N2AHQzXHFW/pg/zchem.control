@@ -1,0 +1,4 @@
+comment = 'Cheminformatics: molecules, substructure and similarity search'
+default_version = '0.3'
+module_pathname = '$libdir/zchem'
+relocatable = true
