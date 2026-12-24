@@ -1,4 +1,4 @@
-//! Pure-Zig GNINA 3D CNN pose & affinity scorer (`default2018` and `dense` architectures).
+//! Pure-Zig & Apple Metal GNINA 3D CNN pose & affinity scorer (`default2018` and `dense` architectures).
 //!
 //! Matches `gnina/gnina` (`libmolgrid` + `completerec`/`completelig`) and `RMeli/gnina-torch`:
 //!   - 3D voxel grid: `dimension = 23.5 Å`, `resolution = 0.5 Å` -> `48 × 48 × 48` voxels
@@ -9,6 +9,7 @@
 //!       * `DenseAffinity`: MaxPool3d(2) + Conv3d + 3× DenseBlock (4× pre-BN Conv3d+ReLU) + Global MaxPool + FC
 //!   - Default GNINA 2021 ensemble: `dense`, `general_default2018_3`, `dense_3`,
 //!     `crossdock_default2018`, `redock_default2018_2`.
+//!   - Optional GPU-resident single-CB Apple Metal backend (`metal_gnina.GninaMetal`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -16,6 +17,8 @@ const zchem = @import("zchem");
 const pdb_io = @import("pdb_io.zig");
 const st_mod = @import("safetensors.zig");
 const vina_types = @import("vina_types.zig");
+const metal_mod = @import("metal_matcha.zig");
+const mg_mod = @import("metal_gnina.zig");
 
 pub const GRID_DIM: usize = 48;
 pub const NUM_CHANNELS: usize = 28;
@@ -34,7 +37,7 @@ pub const DEFAULT_ENSEMBLE = [_][]const u8{
 
 /// Exact `libmolgrid` Gaussian-quadratic constants for `gaussian_radius_multiple = 1.0`.
 const GRM: f32 = 1.0;
-const FRM: f32 = 1.5; // (1 + 2*GRM^2) / (2*GRM)
+const FRM: f32 = 1.5;
 const Q_A: f32 = 0.5413411329464509; // exp(-2) * 4
 const Q_B: f32 = -1.6240233988393528; // -exp(-2) * 12
 const Q_C: f32 = 1.2180175491295146; // exp(-2) * 9
@@ -64,13 +67,13 @@ fn isAromaticReceptorCarbon(res: []const u8, nm: []const u8) bool {
     return false;
 }
 
-const TypedAtom = struct {
+pub const TypedAtom = struct {
     channel: u8,
     radius: f32,
 };
 
 /// Map receptor heavy atom to `completerec` channel (0..13) and exact `smina` `xs_radius`.
-fn typeReceptorGnina(atom: *const pdb_io.ProteinAtom) ?TypedAtom {
+pub fn typeReceptorGnina(atom: *const pdb_io.ProteinAtom) ?TypedAtom {
     const xs = vina_types.typeReceptorAtom(atom);
     const res = std.mem.trim(u8, atom.resName(), " ");
     const nm = atom.atomName();
@@ -87,18 +90,18 @@ fn typeReceptorGnina(atom: *const pdb_io.ProteinAtom) ?TypedAtom {
         53 => .{ .channel = 4, .radius = 2.20 },
         7 => .{ .channel = if (xs == .N_D or xs == .N_DA) 6 else 5, .radius = 1.80 },
         8 => .{ .channel = if (xs == .O_D or xs == .O_DA) 8 else 7, .radius = 1.70 },
-        16, 34 => .{ .channel = 9, .radius = 2.00 }, // Se -> S per libmolgrid
+        16, 34 => .{ .channel = 9, .radius = 2.00 },
         15 => .{ .channel = 10, .radius = 2.10 },
-        20 => .{ .channel = 11, .radius = 1.20 }, // Ca
-        30 => .{ .channel = 12, .radius = 1.20 }, // Zn
-        5 => .{ .channel = 13, .radius = 1.92 }, // B
+        20 => .{ .channel = 11, .radius = 1.20 },
+        30 => .{ .channel = 12, .radius = 1.20 },
+        5 => .{ .channel = 13, .radius = 1.92 },
         12, 25, 26 => .{ .channel = 13, .radius = 1.20 },
         else => if (zchem.element.isMetal(atom.element)) .{ .channel = 13, .radius = 1.20 } else null,
     };
 }
 
 /// Map ligand heavy atom to `completelig` channel (14..27) and exact `smina` `xs_radius`.
-fn typeLigandGnina(mol: *const zchem.mol.Mol, xs_types: []const vina_types.XsType, i: usize) ?TypedAtom {
+pub fn typeLigandGnina(mol: *const zchem.mol.Mol, xs_types: []const vina_types.XsType, i: usize) ?TypedAtom {
     const atom = mol.atoms.items[i];
     const xs = xs_types[i];
     return switch (atom.atomic_num) {
@@ -125,9 +128,7 @@ fn typeLigandGnina(mol: *const zchem.mol.Mol, xs_types: []const vina_types.XsTyp
 fn bounds1D(origin: f32, coord: f32, density_rad: f32) struct { lo: usize, hi: usize } {
     var lo: usize = 0;
     const low_f = coord - density_rad - origin;
-    if (low_f > 0.0) {
-        lo = @intFromFloat(@floor(low_f / GRID_RES));
-    }
+    if (low_f > 0.0) lo = @intFromFloat(@floor(low_f / GRID_RES));
     var hi: usize = 0;
     const high_f = coord + density_rad - origin;
     if (high_f > 0.0) {
@@ -175,7 +176,22 @@ fn splatAtom(grid: []f32, ch: usize, ax: f32, ay: f32, az: f32, ar: f32, ox: f32
     }
 }
 
-/// Build the `[28, 48, 48, 48]` `libmolgrid`-compatible atomic density grid centered on ligand centroid.
+fn computeCenter(lig_coords: []const pdb_io.Vec3, center_override: ?pdb_io.Vec3f) pdb_io.Vec3f {
+    if (center_override) |c| return c;
+    var center: pdb_io.Vec3f = .{ 0, 0, 0 };
+    if (lig_coords.len > 0) {
+        for (lig_coords) |c| {
+            center[0] += @floatCast(c[0]);
+            center[1] += @floatCast(c[1]);
+            center[2] += @floatCast(c[2]);
+        }
+        const inv = 1.0 / @as(f32, @floatFromInt(lig_coords.len));
+        center = .{ center[0] * inv, center[1] * inv, center[2] * inv };
+    }
+    return center;
+}
+
+/// Build the `[28, 48, 48, 48]` `libmolgrid`-compatible atomic density grid on CPU.
 pub fn buildGrid(
     grid: []f32,
     rec_atoms: []const pdb_io.ProteinAtom,
@@ -187,23 +203,12 @@ pub fn buildGrid(
     std.debug.assert(grid.len == GRID_TOTAL);
     @memset(grid, 0.0);
 
-    var center: pdb_io.Vec3f = .{ 0, 0, 0 };
-    if (center_override) |c| {
-        center = c;
-    } else if (lig_coords.len > 0) {
-        for (lig_coords) |c| {
-            center[0] += @floatCast(c[0]);
-            center[1] += @floatCast(c[1]);
-            center[2] += @floatCast(c[2]);
-        }
-        const inv = 1.0 / @as(f32, @floatFromInt(lig_coords.len));
-        center = .{ center[0] * inv, center[1] * inv, center[2] * inv };
-    }
+    const center = computeCenter(lig_coords, center_override);
     const half = GRID_SIZE_ANG * 0.5;
     const ox = center[0] - half;
     const oy = center[1] - half;
     const oz = center[2] - half;
-    const cull = half + 1.5 * 2.25; // max radius * FRM + margin
+    const cull = half + 1.5 * 2.25;
 
     for (rec_atoms) |*a| {
         const ax: f32 = @floatCast(a.coord[0]);
@@ -220,14 +225,63 @@ pub fn buildGrid(
     }
 }
 
-// --- 3D CNN Ops ---
+/// Pack atoms inside the grid bounding box grouped by channel into `gm.atoms_buf` / `gm.ch_off_buf`.
+fn packAtomsForGpu(
+    allocator: Allocator,
+    gm: *mg_mod.GninaMetal,
+    rec_atoms: []const pdb_io.ProteinAtom,
+    lig_mol: *const zchem.mol.Mol,
+    lig_coords: []const pdb_io.Vec3,
+    lig_xs: []const vina_types.XsType,
+    center: pdb_io.Vec3f,
+) !void {
+    const half = GRID_SIZE_ANG * 0.5;
+    const cull = half + 1.5 * 2.25;
+    var buckets: [NUM_CHANNELS]std.ArrayList([4]f32) = @splat(.empty);
+    defer for (&buckets) |*b| b.deinit(allocator);
+
+    for (rec_atoms) |*a| {
+        const ax: f32 = @floatCast(a.coord[0]);
+        const ay: f32 = @floatCast(a.coord[1]);
+        const az: f32 = @floatCast(a.coord[2]);
+        if (@abs(ax - center[0]) > cull or @abs(ay - center[1]) > cull or @abs(az - center[2]) > cull) continue;
+        const ta = typeReceptorGnina(a) orelse continue;
+        try buckets[ta.channel].append(allocator, .{ ax, ay, az, ta.radius });
+    }
+    for (lig_coords, 0..) |c, i| {
+        const ta = typeLigandGnina(lig_mol, lig_xs, i) orelse continue;
+        try buckets[ta.channel].append(allocator, .{ @floatCast(c[0]), @floatCast(c[1]), @floatCast(c[2]), ta.radius });
+    }
+
+    var total: usize = 0;
+    const ch_off = gm.ch_off_buf.sliceU32();
+    for (0..NUM_CHANNELS) |ch| {
+        ch_off[ch] = @intCast(total);
+        total += buckets[ch].items.len;
+    }
+    ch_off[NUM_CHANNELS] = @intCast(total);
+    if (!gm.ensureAtomsCap(@max(total, 1))) return error.OutOfMemory;
+    const dst = gm.atoms_buf.sliceF32();
+    var off: usize = 0;
+    for (0..NUM_CHANNELS) |ch| {
+        for (buckets[ch].items) |at| {
+            dst[off * 4 + 0] = at[0];
+            dst[off * 4 + 1] = at[1];
+            dst[off * 4 + 2] = at[2];
+            dst[off * 4 + 3] = at[3];
+            off += 1;
+        }
+    }
+}
+
+// --- 3D CNN Params (CPU + GPU) ---
 
 const Conv3d = struct {
     in_ch: usize,
     out_ch: usize,
-    k: usize, // 1 or 3
-    weight: []f32, // [out_ch, in_ch, k, k, k]
-    bias: []f32, // [out_ch]
+    k: usize,
+    weight: []f32,
+    bias: []f32,
 
     fn load(st: *const st_mod.SafeTensors, alloc: Allocator, prefix: []const u8, in_c: usize, out_c: usize, k: usize) !Conv3d {
         var b: [192]u8 = undefined;
@@ -243,10 +297,31 @@ const Conv3d = struct {
     }
 };
 
+const GpuConv3d = struct {
+    w: metal_mod.GpuBuf,
+    b: metal_mod.GpuBuf,
+    in_ch: u32,
+    out_ch: u32,
+
+    fn upload(mtl: *const metal_mod.MetalContext, c: *const Conv3d) ?GpuConv3d {
+        const w = mtl.uploadF32(c.weight) orelse return null;
+        const b = mtl.uploadF32(c.bias) orelse {
+            w.deinit();
+            return null;
+        };
+        return .{ .w = w, .b = b, .in_ch = @intCast(c.in_ch), .out_ch = @intCast(c.out_ch) };
+    }
+
+    fn deinit(self: *GpuConv3d) void {
+        self.w.deinit();
+        self.b.deinit();
+    }
+};
+
 const BatchNorm3d = struct {
     ch: usize,
-    scale: []f32, // gamma / sqrt(var + eps)
-    shift: []f32, // beta - mean * scale
+    scale: []f32,
+    shift: []f32,
 
     fn load(st: *const st_mod.SafeTensors, alloc: Allocator, prefix: []const u8, ch: usize) !BatchNorm3d {
         var b: [192]u8 = undefined;
@@ -276,6 +351,25 @@ const BatchNorm3d = struct {
     }
 };
 
+const GpuBn = struct {
+    scale: metal_mod.GpuBuf,
+    shift: metal_mod.GpuBuf,
+
+    fn upload(mtl: *const metal_mod.MetalContext, bn: *const BatchNorm3d) ?GpuBn {
+        const sc = mtl.uploadF32(bn.scale) orelse return null;
+        const sh = mtl.uploadF32(bn.shift) orelse {
+            sc.deinit();
+            return null;
+        };
+        return .{ .scale = sc, .shift = sh };
+    }
+
+    fn deinit(self: *GpuBn) void {
+        self.scale.deinit();
+        self.shift.deinit();
+    }
+};
+
 const Linear = struct {
     in_dim: usize,
     out_dim: usize,
@@ -295,6 +389,28 @@ const Linear = struct {
         alloc.free(self.bias);
     }
 };
+
+const GpuLinear = struct {
+    w: metal_mod.GpuBuf,
+    b: metal_mod.GpuBuf,
+    in_dim: u32,
+
+    fn upload(mtl: *const metal_mod.MetalContext, l: *const Linear) ?GpuLinear {
+        const w = mtl.uploadF32(l.weight) orelse return null;
+        const b = mtl.uploadF32(l.bias) orelse {
+            w.deinit();
+            return null;
+        };
+        return .{ .w = w, .b = b, .in_dim = @intCast(l.in_dim) };
+    }
+
+    fn deinit(self: *GpuLinear) void {
+        self.w.deinit();
+        self.b.deinit();
+    }
+};
+
+// --- CPU reference kernels ---
 
 fn avgPool2x2x2(in: []const f32, out: []f32, ch: usize, s: usize) void {
     const os = s / 2;
@@ -350,11 +466,9 @@ fn maxPool2x2x2(in: []const f32, out: []f32, ch: usize, s: usize) void {
 }
 
 fn conv3dRelu(conv: *const Conv3d, in: []const f32, out: []f32, s: usize) void {
-    const s2 = s * s;
-    const s3 = s * s2;
+    const s3 = s * s * s;
     const oc_n = conv.out_ch;
     const ic_n = conv.in_ch;
-
     if (conv.k == 1) {
         for (0..oc_n) |oc| {
             const orow = out[oc * s3 ..][0..s3];
@@ -380,8 +494,6 @@ fn conv3dRelu(conv: *const Conv3d, in: []const f32, out: []f32, s: usize) void {
         }
         return;
     }
-
-    // k == 3, pad == 1, stride == 1
     for (0..oc_n) |oc| {
         const orow = out[oc * s3 ..][0..s3];
         @memset(orow, conv.bias[oc]);
@@ -464,6 +576,50 @@ fn poseProbFromLogits(logits: [2]f32) f32 {
 
 // --- Model structs ---
 
+const GpuDefault2018 = struct {
+    c1: GpuConv3d,
+    c2: GpuConv3d,
+    c3: GpuConv3d,
+    c4: GpuConv3d,
+    c5: GpuConv3d,
+    pose: GpuLinear,
+    affinity: GpuLinear,
+
+    fn upload(mtl: *const metal_mod.MetalContext, m: *const Default2018Model) ?GpuDefault2018 {
+        return .{
+            .c1 = GpuConv3d.upload(mtl, &m.c1) orelse return null,
+            .c2 = GpuConv3d.upload(mtl, &m.c2) orelse return null,
+            .c3 = GpuConv3d.upload(mtl, &m.c3) orelse return null,
+            .c4 = GpuConv3d.upload(mtl, &m.c4) orelse return null,
+            .c5 = GpuConv3d.upload(mtl, &m.c5) orelse return null,
+            .pose = GpuLinear.upload(mtl, &m.pose) orelse return null,
+            .affinity = GpuLinear.upload(mtl, &m.affinity) orelse return null,
+        };
+    }
+
+    fn deinit(self: *GpuDefault2018) void {
+        self.c1.deinit();
+        self.c2.deinit();
+        self.c3.deinit();
+        self.c4.deinit();
+        self.c5.deinit();
+        self.pose.deinit();
+        self.affinity.deinit();
+    }
+
+    fn encode(self: *const GpuDefault2018, gm: *const mg_mod.GninaMetal, enc: metal_mod.Encoder, out_idx: u32) void {
+        gm.encPool(enc, false, gm.grid_buf, gm.d24_a, 28, 48);
+        gm.encConv3(enc, gm.d24_a, self.c1.w, self.c1.b, null, null, gm.d24_b, 28, 32, 24, 0);
+        gm.encConv1(enc, gm.d24_b, self.c2.w, self.c2.b, gm.d24_a, 32, 32, 24, 0);
+        gm.encPool(enc, false, gm.d24_a, gm.d12_a, 32, 24);
+        gm.encConv3(enc, gm.d12_a, self.c3.w, self.c3.b, null, null, gm.d12_b, 32, 64, 12, 0);
+        gm.encConv1(enc, gm.d12_b, self.c4.w, self.c4.b, gm.d12_a, 64, 64, 12, 0);
+        gm.encPool(enc, false, gm.d12_a, gm.d6_a, 64, 12);
+        gm.encConv3(enc, gm.d6_a, self.c5.w, self.c5.b, null, null, gm.d6_b, 64, 128, 6, 0);
+        gm.encHeads(enc, gm.d6_b, self.pose.w, self.pose.b, self.affinity.w, self.affinity.b, 128 * 6 * 6 * 6, out_idx);
+    }
+};
+
 const Default2018Model = struct {
     c1: Conv3d,
     c2: Conv3d,
@@ -472,6 +628,7 @@ const Default2018Model = struct {
     c5: Conv3d,
     pose: Linear,
     affinity: Linear,
+    gpu: ?GpuDefault2018 = null,
 
     fn load(st: *const st_mod.SafeTensors, alloc: Allocator) !Default2018Model {
         return .{
@@ -486,6 +643,7 @@ const Default2018Model = struct {
     }
 
     fn deinit(self: *Default2018Model, alloc: Allocator) void {
+        if (self.gpu) |*g| g.deinit();
         self.c1.deinit(alloc);
         self.c2.deinit(alloc);
         self.c3.deinit(alloc);
@@ -565,6 +723,83 @@ const DenseBlockParams = struct {
     }
 };
 
+const GpuDenseBlock = struct {
+    bns: [4]GpuBn,
+    convs: [4]GpuConv3d,
+    in_ch: u32,
+
+    fn upload(mtl: *const metal_mod.MetalContext, db: *const DenseBlockParams) ?GpuDenseBlock {
+        var gd: GpuDenseBlock = undefined;
+        gd.in_ch = @intCast(db.in_ch);
+        for (0..4) |k| {
+            gd.bns[k] = GpuBn.upload(mtl, &db.bns[k]) orelse return null;
+            gd.convs[k] = GpuConv3d.upload(mtl, &db.convs[k]) orelse return null;
+        }
+        return gd;
+    }
+
+    fn deinit(self: *GpuDenseBlock) void {
+        for (&self.bns) |*bn| bn.deinit();
+        for (&self.convs) |*c| c.deinit();
+    }
+
+    fn encode(self: *const GpuDenseBlock, gm: *const mg_mod.GninaMetal, enc: metal_mod.Encoder, buf: metal_mod.GpuBuf, s: u32) void {
+        var cur: u32 = self.in_ch;
+        for (0..4) |k| {
+            // Fused pre-activation BatchNorm3d + Conv3d(3x3x3) + ReLU + zero-copy concat into buf[cur..]
+            gm.encConv3(enc, buf, self.convs[k].w, self.convs[k].b, self.bns[k].scale, self.bns[k].shift, buf, cur, 16, s, cur);
+            cur += 16;
+        }
+    }
+};
+
+const GpuDense = struct {
+    init_conv: GpuConv3d,
+    blocks: [3]GpuDenseBlock,
+    bottleneck0: GpuConv3d,
+    bottleneck1: GpuConv3d,
+    pose: GpuLinear,
+    affinity: GpuLinear,
+
+    fn upload(mtl: *const metal_mod.MetalContext, m: *const DenseModel) ?GpuDense {
+        return .{
+            .init_conv = GpuConv3d.upload(mtl, &m.init_conv) orelse return null,
+            .blocks = .{
+                GpuDenseBlock.upload(mtl, &m.blocks[0]) orelse return null,
+                GpuDenseBlock.upload(mtl, &m.blocks[1]) orelse return null,
+                GpuDenseBlock.upload(mtl, &m.blocks[2]) orelse return null,
+            },
+            .bottleneck0 = GpuConv3d.upload(mtl, &m.bottleneck0) orelse return null,
+            .bottleneck1 = GpuConv3d.upload(mtl, &m.bottleneck1) orelse return null,
+            .pose = GpuLinear.upload(mtl, &m.pose) orelse return null,
+            .affinity = GpuLinear.upload(mtl, &m.affinity) orelse return null,
+        };
+    }
+
+    fn deinit(self: *GpuDense) void {
+        self.init_conv.deinit();
+        for (&self.blocks) |*bl| bl.deinit();
+        self.bottleneck0.deinit();
+        self.bottleneck1.deinit();
+        self.pose.deinit();
+        self.affinity.deinit();
+    }
+
+    fn encode(self: *const GpuDense, gm: *const mg_mod.GninaMetal, enc: metal_mod.Encoder, out_idx: u32) void {
+        gm.encPool(enc, true, gm.grid_buf, gm.d24_b, 28, 48);
+        gm.encConv3(enc, gm.d24_b, self.init_conv.w, self.init_conv.b, null, null, gm.d24_a, 28, 32, 24, 0);
+        self.blocks[0].encode(gm, enc, gm.d24_a, 24);
+        gm.encConv1(enc, gm.d24_a, self.bottleneck0.w, self.bottleneck0.b, gm.d24_b, 96, 96, 24, 0);
+        gm.encPool(enc, true, gm.d24_b, gm.d12_a, 96, 24);
+        self.blocks[1].encode(gm, enc, gm.d12_a, 12);
+        gm.encConv1(enc, gm.d12_a, self.bottleneck1.w, self.bottleneck1.b, gm.d12_b, 160, 160, 12, 0);
+        gm.encPool(enc, true, gm.d12_b, gm.d6_a, 160, 12);
+        self.blocks[2].encode(gm, enc, gm.d6_a, 6);
+        gm.encGlobalMaxPool(enc, gm.d6_a, gm.pooled, 224, 6);
+        gm.encHeads(enc, gm.pooled, self.pose.w, self.pose.b, self.affinity.w, self.affinity.b, 224, out_idx);
+    }
+};
+
 const DenseModel = struct {
     init_conv: Conv3d,
     blocks: [3]DenseBlockParams,
@@ -572,6 +807,7 @@ const DenseModel = struct {
     bottleneck1: Conv3d,
     pose: Linear,
     affinity: Linear,
+    gpu: ?GpuDense = null,
 
     fn load(st: *const st_mod.SafeTensors, alloc: Allocator) !DenseModel {
         return .{
@@ -589,6 +825,7 @@ const DenseModel = struct {
     }
 
     fn deinit(self: *DenseModel, alloc: Allocator) void {
+        if (self.gpu) |*g| g.deinit();
         self.init_conv.deinit(alloc);
         for (&self.blocks) |*bl| bl.deinit(alloc);
         self.bottleneck0.deinit(alloc);
@@ -659,6 +896,26 @@ pub const GninaModel = union(enum) {
         return .{ .default2018 = try Default2018Model.load(&st, allocator) };
     }
 
+    pub fn uploadGpu(self: *GninaModel, mtl: *const metal_mod.MetalContext) bool {
+        switch (self.*) {
+            .default2018 => |*m| {
+                m.gpu = GpuDefault2018.upload(mtl, m);
+                return m.gpu != null;
+            },
+            .dense => |*m| {
+                m.gpu = GpuDense.upload(mtl, m);
+                return m.gpu != null;
+            },
+        }
+    }
+
+    pub fn encodeGpu(self: *const GninaModel, gm: *const mg_mod.GninaMetal, enc: metal_mod.Encoder, out_idx: u32) void {
+        switch (self.*) {
+            .default2018 => |*m| m.gpu.?.encode(gm, enc, out_idx),
+            .dense => |*m| m.gpu.?.encode(gm, enc, out_idx),
+        }
+    }
+
     pub fn deinit(self: *GninaModel, allocator: Allocator) void {
         switch (self.*) {
             .default2018 => |*m| m.deinit(allocator),
@@ -677,8 +934,18 @@ pub const GninaModel = union(enum) {
 pub const GninaEnsemble = struct {
     allocator: Allocator,
     models: []GninaModel,
+    gpu: ?mg_mod.GninaMetal = null,
 
     pub fn load(allocator: Allocator, weights_dir: []const u8, cnn_name: []const u8) !GninaEnsemble {
+        return try loadWithMetal(allocator, weights_dir, cnn_name, null);
+    }
+
+    pub fn loadWithMetal(
+        allocator: Allocator,
+        weights_dir: []const u8,
+        cnn_name: []const u8,
+        metal: ?*const metal_mod.MetalContext,
+    ) !GninaEnsemble {
         var names_list: std.ArrayList([]const u8) = .empty;
         defer names_list.deinit(allocator);
         if (std.mem.eql(u8, cnn_name, "default")) {
@@ -698,16 +965,69 @@ pub const GninaEnsemble = struct {
             models[i] = try GninaModel.load(allocator, p);
             loaded = i + 1;
         }
-        return .{ .allocator = allocator, .models = models };
+        var gm_opt: ?mg_mod.GninaMetal = null;
+        if (metal) |mtl| {
+            if (mg_mod.GninaMetal.init(mtl)) |gm| {
+                var all_ok = true;
+                for (models) |*m| {
+                    if (!m.uploadGpu(mtl)) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if (all_ok) {
+                    gm_opt = gm;
+                } else {
+                    var tmp = gm;
+                    tmp.deinit();
+                }
+            }
+        }
+        return .{ .allocator = allocator, .models = models, .gpu = gm_opt };
     }
 
     pub fn deinit(self: *GninaEnsemble) void {
+        if (self.gpu) |*g| g.deinit();
         for (self.models) |*m| m.deinit(self.allocator);
         self.allocator.free(self.models);
         self.* = undefined;
     }
 
+    fn aggregateOutPair(self: *const GninaEnsemble, out_pair: []const f32) ScoreResult {
+        var sum_score: f64 = 0.0;
+        var sum_aff: f64 = 0.0;
+        var sum_aff2: f64 = 0.0;
+        for (0..self.models.len) |i| {
+            const sc = out_pair[i * 2 + 0];
+            const af = out_pair[i * 2 + 1];
+            sum_score += sc;
+            sum_aff += af;
+            sum_aff2 += @as(f64, af) * @as(f64, af);
+        }
+        const n: f64 = @floatFromInt(self.models.len);
+        const mean_score = sum_score / n;
+        const mean_aff = sum_aff / n;
+        const var_aff = @max(0.0, sum_aff2 / n - mean_aff * mean_aff);
+        return .{
+            .cnn_score = @floatCast(mean_score),
+            .cnn_affinity = @floatCast(mean_aff),
+            .cnn_variance = @floatCast(var_aff),
+        };
+    }
+
+    /// Score a prebuilt `[28, 48, 48, 48]` grid (single-CB GPU when enabled, else CPU).
     pub fn scoreGrid(self: *const GninaEnsemble, allocator: Allocator, grid: []const f32) !ScoreResult {
+        if (self.gpu) |*gm| {
+            const pool = metal_mod.MetalContext.withPoolPush();
+            defer metal_mod.MetalContext.withPoolPop(pool);
+            @memcpy(gm.grid_buf.sliceF32()[0..GRID_TOTAL], grid[0..GRID_TOTAL]);
+            const enc = gm.mtl.beginEncoder() orelse return error.MetalEncodeFailed;
+            for (self.models, 0..) |*m, i| {
+                m.encodeGpu(gm, enc, @intCast(i));
+            }
+            enc.endAndWait();
+            return self.aggregateOutPair(gm.out_pair.sliceF32());
+        }
         var sum_score: f64 = 0.0;
         var sum_aff: f64 = 0.0;
         var sum_aff2: f64 = 0.0;
@@ -728,14 +1048,29 @@ pub const GninaEnsemble = struct {
         };
     }
 
+    /// End-to-end gridding + ensemble inference (single Metal command buffer when GPU enabled!).
     pub fn scoreComplex(
-        self: *const GninaEnsemble,
+        self: *GninaEnsemble,
         allocator: Allocator,
         rec_atoms: []const pdb_io.ProteinAtom,
         lig_mol: *const zchem.mol.Mol,
         lig_coords: []const pdb_io.Vec3,
         lig_xs: []const vina_types.XsType,
     ) !ScoreResult {
+        if (self.gpu) |*gm| {
+            const pool = metal_mod.MetalContext.withPoolPush();
+            defer metal_mod.MetalContext.withPoolPop(pool);
+            const center = computeCenter(lig_coords, null);
+            try packAtomsForGpu(allocator, gm, rec_atoms, lig_mol, lig_coords, lig_xs, center);
+            const half = GRID_SIZE_ANG * 0.5;
+            const enc = gm.mtl.beginEncoder() orelse return error.MetalEncodeFailed;
+            gm.encGridSplat(enc, center[0] - half, center[1] - half, center[2] - half, GRID_RES, GRID_DIM, NUM_CHANNELS);
+            for (self.models, 0..) |*m, i| {
+                m.encodeGpu(gm, enc, @intCast(i));
+            }
+            enc.endAndWait();
+            return self.aggregateOutPair(gm.out_pair.sliceF32());
+        }
         const grid = try allocator.alloc(f32, GRID_TOTAL);
         defer allocator.free(grid);
         buildGrid(grid, rec_atoms, lig_mol, lig_coords, lig_xs, null);
@@ -744,11 +1079,9 @@ pub const GninaEnsemble = struct {
 };
 
 test "gnina grid bounds and gaussian-quadratic continuity" {
-    // At crossover r = ar * GRM (dr = 1.0), quadratic == exp(-2)
     const cross_q = (Q_A * 1.0 + Q_B) * 1.0 + Q_C;
     const cross_g = @exp(@as(f32, -2.0));
     try std.testing.expectApproxEqAbs(cross_g, cross_q, 1e-6);
-    // At cutoff r = ar * FRM (dr = 1.5), quadratic == 0
     const end_q = (Q_A * 1.5 + Q_B) * 1.5 + Q_C;
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), end_q, 1e-6);
 }

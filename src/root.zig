@@ -14,6 +14,7 @@ pub const matcha_feat = @import("matcha_feat.zig");
 pub const metal_matcha = @import("metal_matcha.zig");
 pub const matcha = @import("matcha.zig");
 pub const esm2_t12 = @import("esm2_t12.zig");
+pub const metal_gnina = @import("metal_gnina.zig");
 pub const gnina = @import("gnina.zig");
 
 test {

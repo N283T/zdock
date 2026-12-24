@@ -1728,6 +1728,50 @@ pub fn applyTrRotInplace(pos: []Vec3f, tr: Vec3f, rot: [9]f32) void {
     }
 }
 
+/// Draw a uniform random unit quaternion rotation matrix (Shoemake method).
+pub fn randomRotmat(rng: std.Random) [9]f32 {
+    const r1 = rng.float(f32);
+    const r2 = rng.float(f32) * (2.0 * std.math.pi);
+    const r3 = rng.float(f32) * (2.0 * std.math.pi);
+    const s1 = @sqrt(1.0 - r1);
+    const s2 = @sqrt(r1);
+    const qx = s1 * @sin(r2);
+    const qy = s1 * @cos(r2);
+    const qz = s2 * @sin(r3);
+    const qw = s2 * @cos(r3);
+    return .{
+        1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy - qz * qw),       2.0 * (qx * qz + qy * qw),
+        2.0 * (qx * qy + qz * qw),       1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz - qx * qw),
+        2.0 * (qx * qz - qy * qw),       2.0 * (qy * qz + qx * qw),       1.0 - 2.0 * (qx * qx + qy * qy),
+    };
+}
+
+/// Randomize ligand pose matching upstream Matcha `randomize_ligand_with_preds`:
+///   tr ~ N(center, tr_std^2), rot ~ Uniform(SO(3)), tor ~ Uniform(-pi, pi).
+pub fn randomizePoseInplace(
+    allocator: Allocator,
+    pos: []Vec3f,
+    lig_feat: *const feat_mod.LigFeatures,
+    rng: std.Random,
+    center: Vec3f,
+    tr_std: f32,
+) !void {
+    const tr: Vec3f = .{
+        center[0] + @as(f32, @floatCast(rng.floatNorm(f64))) * tr_std,
+        center[1] + @as(f32, @floatCast(rng.floatNorm(f64))) * tr_std,
+        center[2] + @as(f32, @floatCast(rng.floatNorm(f64))) * tr_std,
+    };
+    const rot = randomRotmat(rng);
+    applyTrRotInplace(pos, tr, rot);
+    const nb = lig_feat.nRotBonds();
+    if (nb > 0) {
+        const tor = try allocator.alloc(f32, nb);
+        defer allocator.free(tor);
+        for (tor) |*a| a.* = (rng.float(f32) * 2.0 - 1.0) * std.math.pi;
+        applyTorChangesInplace(pos, lig_feat, tor);
+    }
+}
+
 /// Integrate one Matcha stage via Euler ODE (`num_steps`, default 10) matching `matcha/utils/inference.py`.
 /// Uploads static complex tensors to GPU once per stage when Metal is enabled.
 pub fn runEulerStage(

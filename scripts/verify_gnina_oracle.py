@@ -118,44 +118,65 @@ def main() -> None:
             pt_scores.append(p_score)
             pt_affs.append(p_aff)
 
-            sj = Path(td) / f"{name}.json"
-            t2 = time.perf_counter()
+            for backend in ("cpu", "gpu"):
+                sj = Path(td) / f"{name}_{backend}.json"
+                t2 = time.perf_counter()
+                subprocess.run(
+                    [
+                        str(ZDOCK_BIN), "gnina",
+                        "-r", str(REC_PDB), "-l", str(LIG_SDF),
+                        "--weights-dir", str(SAFETENSORS_DIR),
+                        "--cnn", name,
+                        f"--{backend}",
+                        "--json", str(sj),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                )
+                zm = (time.perf_counter() - t2) * 1e3
+                zj = json.loads(sj.read_text())
+                ds = abs(zj["cnn_score"] - p_score)
+                da = abs(zj["cnn_affinity"] - p_aff)
+                print(
+                    f"  {name:24s} ({backend:3s}) | score zig={zj['cnn_score']:.6f} pt={p_score:.6f} (|d|={ds:.2e}) | "
+                    f"aff zig={zj['cnn_affinity']:.6f} pt={p_aff:.6f} (|d|={da:.2e}) | "
+                    f"grid={zj['grid_ms']:.1f}ms infer={zj['infer_ms']:.1f}ms cli={zm:.0f}ms pt={pt_ms:.0f}ms"
+                )
+                assert ds < 1e-5, f"FAIL score parity {name}/{backend}: {ds}"
+                assert da < 1e-5, f"FAIL affinity parity {name}/{backend}: {da}"
+
+        # Also benchmark default 5-model ensemble on GPU vs CPU
+        ens_score = float(np.mean(pt_scores))
+        ens_aff = float(np.mean(pt_affs))
+        ens_var = float(np.var(pt_affs))
+        print("\n=== GNINA Default 5-Model Ensemble Parity & Timing (1HVY_D16) ===")
+        for backend in ("cpu", "gpu"):
+            dj = Path(td) / f"ens_{backend}.json"
+            t3 = time.perf_counter()
             subprocess.run(
                 [
                     str(ZDOCK_BIN), "gnina",
                     "-r", str(REC_PDB), "-l", str(LIG_SDF),
                     "--weights-dir", str(SAFETENSORS_DIR),
-                    "--cnn", name,
-                    "--json", str(sj),
+                    "--cnn", "default",
+                    f"--{backend}",
+                    "--json", str(dj),
                 ],
                 check=True,
                 stdout=subprocess.DEVNULL,
             )
-            zm = (time.perf_counter() - t2) * 1e3
-            zj = json.loads(sj.read_text())
-            ds = abs(zj["cnn_score"] - p_score)
-            da = abs(zj["cnn_affinity"] - p_aff)
+            cm = (time.perf_counter() - t3) * 1e3
+            z = json.loads(dj.read_text())
             print(
-                f"  {name:24s} | score zig={zj['cnn_score']:.6f} pt={p_score:.6f} (|d|={ds:.2e}) | "
-                f"aff zig={zj['cnn_affinity']:.6f} pt={p_aff:.6f} (|d|={da:.2e}) | zig={zm:.0f}ms pt={pt_ms:.0f}ms"
+                f"  [{backend:3s}] score={z['cnn_score']:.6f} (|d|={abs(z['cnn_score'] - ens_score):.2e}) | "
+                f"aff={z['cnn_affinity']:.6f} (|d|={abs(z['cnn_affinity'] - ens_aff):.2e}) | "
+                f"var={z['cnn_variance']:.6f} (|d|={abs(z['cnn_variance'] - ens_var):.2e}) | "
+                f"grid={z['grid_ms']:.1f}ms infer={z['infer_ms']:.1f}ms cli={cm:.0f}ms"
             )
-            assert ds < 1e-4, f"FAIL score parity {name}: {ds}"
-            assert da < 1e-4, f"FAIL affinity parity {name}: {da}"
-
-        ens_score = float(np.mean(pt_scores))
-        ens_aff = float(np.mean(pt_affs))
-        ens_var = float(np.var(pt_affs))
-        print("\n=== GNINA Default 5-Model Ensemble Parity (1HVY_D16) ===")
-        print(
-            f"  score:    zig={z_def['cnn_score']:.6f} pt={ens_score:.6f} (|d|={abs(z_def['cnn_score'] - ens_score):.2e})\n"
-            f"  affinity: zig={z_def['cnn_affinity']:.6f} pt={ens_aff:.6f} (|d|={abs(z_def['cnn_affinity'] - ens_aff):.2e})\n"
-            f"  variance: zig={z_def['cnn_variance']:.6f} pt={ens_var:.6f} (|d|={abs(z_def['cnn_variance'] - ens_var):.2e})\n"
-            f"  total CLI time (incl. gridding + 5 models): {z_ms:.0f} ms"
-        )
-        assert abs(z_def["cnn_score"] - ens_score) < 1e-4
-        assert abs(z_def["cnn_affinity"] - ens_aff) < 1e-4
-        assert abs(z_def["cnn_variance"] - ens_var) < 1e-4
-        print("PASS: GNINA 3D CNN matches gnina-torch PyTorch (< 1e-4 abs diff)!")
+            assert abs(z["cnn_score"] - ens_score) < 1e-5
+            assert abs(z["cnn_affinity"] - ens_aff) < 1e-5
+            assert abs(z["cnn_variance"] - ens_var) < 1e-5
+        print("PASS: GNINA 3D CNN CPU & Metal GPU match gnina-torch PyTorch (< 1e-5 abs diff)!")
 
 
 if __name__ == "__main__":

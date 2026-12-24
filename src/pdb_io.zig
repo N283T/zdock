@@ -307,6 +307,53 @@ pub fn loadLigandSdfFile(allocator: Allocator, path: []const u8) !zchem.mol.Mol 
     return try parseLigandSdf(allocator, text);
 }
 
+/// Parse all valid molecules from a multi-record SDF (`$$$$` separated) file.
+pub fn loadMultiLigandSdfFile(allocator: Allocator, path: []const u8) ![]zchem.mol.Mol {
+    const text = try readFileAlloc(allocator, path, 256 * 1024 * 1024);
+    defer allocator.free(text);
+    var mols: std.ArrayList(zchem.mol.Mol) = .empty;
+    errdefer {
+        for (mols.items) |*m| m.deinit();
+        mols.deinit(allocator);
+    }
+    var it = std.mem.splitSequence(u8, text, "$$$$");
+    while (it.next()) |raw_rec| {
+        const rec = std.mem.trim(u8, raw_rec, " \t\r\n");
+        if (rec.len < 20) continue;
+        // Preserve leading newline/blank title lines from molfile if stripped
+        const start_slice = if (std.mem.indexOf(u8, raw_rec, "\n")) |nl| blk: {
+            if (std.mem.trim(u8, raw_rec[0..nl], "\r").len == 0) break :blk raw_rec[nl + 1 ..];
+            break :blk raw_rec;
+        } else raw_rec;
+        if (start_slice.len < 20) continue;
+        var mol = zchem.molfile.parse(allocator, start_slice, .{}) catch continue;
+        errdefer mol.deinit();
+        if (mol.atoms.items.len == 0 or mol.coords == null) {
+            mol.deinit();
+            continue;
+        }
+        zchem.hydrogens.removeHs(&mol) catch {
+            mol.deinit();
+            continue;
+        };
+        zchem.valence.update(&mol, false, null) catch {
+            mol.deinit();
+            continue;
+        };
+        _ = mol.ringInfo() catch {
+            mol.deinit();
+            continue;
+        };
+        try mols.append(allocator, mol);
+    }
+    return try mols.toOwnedSlice(allocator);
+}
+
+pub fn freeMols(allocator: Allocator, mols: []zchem.mol.Mol) void {
+    for (mols) |*m| m.deinit();
+    allocator.free(mols);
+}
+
 pub const SdfProp = struct {
     name: []const u8,
     value: []const u8,

@@ -897,7 +897,30 @@ pub const MetalContext = struct {
         };
     }
 
-    fn makePso(dev: Id, lib: Id, name: [*:0]const u8) ?Id {
+    pub fn compileLibrary(self: *const MetalContext, src: [:0]const u8) ?Id {
+        if (comptime !enabled) return null;
+        const src_ns = nsString(src.ptr) orelse return null;
+        var err: ?Id = null;
+        const lib = send(fn (Id, Sel, Id, ?Id, *?Id) callconv(.c) ?Id)(
+            self.device,
+            sel("newLibraryWithSource:options:error:"),
+            src_ns,
+            null,
+            &err,
+        ) orelse {
+            if (err) |e| {
+                const desc = send(fn (Id, Sel) callconv(.c) ?Id)(e, sel("localizedDescription"));
+                if (desc) |d| {
+                    const utf8 = send(fn (Id, Sel) callconv(.c) ?[*:0]const u8)(d, sel("UTF8String"));
+                    if (utf8) |s| std.debug.print("metal shader error: {s}\n", .{std.mem.span(s)});
+                }
+            }
+            return null;
+        };
+        return lib;
+    }
+
+    pub fn makePso(dev: Id, lib: Id, name: [*:0]const u8) ?Id {
         const fn_obj = send(fn (Id, Sel, Id) callconv(.c) ?Id)(lib, sel("newFunctionWithName:"), nsString(name).?) orelse {
             std.debug.print("metal_matcha: missing kernel {s}\n", .{std.mem.span(name)});
             return null;
