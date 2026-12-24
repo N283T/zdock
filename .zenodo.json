@@ -1,0 +1,21 @@
+{
+  "title": "zdock",
+  "description": "<p>Standalone pure-Zig molecular docking and scoring engine supporting AutoDock Vina/smina, Matcha, ESM2-35M, GNINA 3D CNN scoring, and PoseBusters checks on Apple Metal and CPU.</p>",
+  "upload_type": "software",
+  "access_right": "open",
+  "license": "MIT",
+  "creators": [
+    {
+      "name": "Nagae, Tsubasa",
+      "affiliation": "Artificial Intelligence Research Center (AIRC), National Institute of Advanced Industrial Science and Technology (AIST); Graduate School of Medical Life Science, Yokohama City University",
+      "orcid": "0009-0003-2202-8741"
+    }
+  ],
+  "keywords": [
+    "molecular-docking",
+    "drug-discovery",
+    "structural-biology",
+    "apple-metal",
+    "zig"
+  ]
+}
