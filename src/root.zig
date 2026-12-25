@@ -11,6 +11,7 @@ pub const grid = @import("grid.zig");
 pub const search = @import("search.zig");
 pub const posebusters = @import("posebusters.zig");
 pub const matcha_feat = @import("matcha_feat.zig");
+pub const cuda_matcha = @import("cuda_matcha.zig");
 pub const metal_matcha = @import("metal_matcha.zig");
 pub const matcha = @import("matcha.zig");
 pub const esm2_t12 = @import("esm2_t12.zig");
@@ -23,6 +24,7 @@ test {
     _ = torsion_tree;
     _ = vina_score;
     _ = grid;
+    _ = cuda_matcha;
     _ = matcha;
     _ = esm2_t12;
     _ = gnina;

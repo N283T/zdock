@@ -272,6 +272,8 @@ fn packAtomsForGpu(
             off += 1;
         }
     }
+    gm.ch_off_buf.syncToDevice(gm.mtl, (NUM_CHANNELS + 1) * 4);
+    gm.atoms_buf.syncToDevice(gm.mtl, total * 16);
 }
 
 // --- 3D CNN Params (CPU + GPU) ---
@@ -1020,12 +1022,13 @@ pub const GninaEnsemble = struct {
         if (self.gpu) |*gm| {
             const pool = metal_mod.MetalContext.withPoolPush();
             defer metal_mod.MetalContext.withPoolPop(pool);
-            @memcpy(gm.grid_buf.sliceF32()[0..GRID_TOTAL], grid[0..GRID_TOTAL]);
+            gm.grid_buf.uploadSliceF32(gm.mtl, grid[0..GRID_TOTAL]);
             const enc = gm.mtl.beginEncoder() orelse return error.MetalEncodeFailed;
             for (self.models, 0..) |*m, i| {
                 m.encodeGpu(gm, enc, @intCast(i));
             }
             enc.endAndWait();
+            gm.out_pair.syncToHost(gm.mtl, self.models.len * 2 * 4);
             return self.aggregateOutPair(gm.out_pair.sliceF32());
         }
         var sum_score: f64 = 0.0;
@@ -1069,6 +1072,7 @@ pub const GninaEnsemble = struct {
                 m.encodeGpu(gm, enc, @intCast(i));
             }
             enc.endAndWait();
+            gm.out_pair.syncToHost(gm.mtl, self.models.len * 2 * 4);
             return self.aggregateOutPair(gm.out_pair.sliceF32());
         }
         const grid = try allocator.alloc(f32, GRID_TOTAL);

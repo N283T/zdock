@@ -863,7 +863,13 @@ pub const MatchaModel = struct {
         if (nb > 0) {
             const mr = sc.mask_rot_f32.sliceF32();
             for (0..nb * n_lig) |k| mr[k] = if (lig_feat.mask_rotate[k]) 1.0 else 0.0;
+            sc.mask_rot_f32.syncToDevice(mtl, nb * n_lig * 4);
         }
+        sc.lig_node_types.syncToDevice(mtl, n_lig_cls * 4);
+        sc.cplx_node_types.syncToDevice(mtl, (n_lig_cls + n_prot) * 4);
+        sc.prot_esm.syncToDevice(mtl, n_prot * LLM_D * 4);
+        sc.prot_ca.syncToDevice(mtl, n_prot * 3 * 4);
+        sc.pos_all.syncToDevice(mtl, (n_lig_cls + n_prot) * 3 * 4);
         return true;
     }
 
@@ -1001,7 +1007,11 @@ pub const MatchaModel = struct {
                 rv[bi * 3 + 1] = pu[1] - pv[1];
                 rv[bi * 3 + 2] = pu[2] - pv[2];
             }
+            sc.rot_vecs.syncToDevice(mtl, nb * 3 * 4);
         }
+        sc.lig_pos_cls.syncToDevice(mtl, n_lig_cls * 3 * 4);
+        sc.pos_all.syncToDevice(mtl, n_lig_cls * 3 * 4);
+        sc.lig_seq.syncToDevice(mtl, n_lig_cls * D * 4);
 
         // Encode entire forwardStep into a SINGLE MTLCommandBuffer / MTLComputeCommandEncoder
         const enc = mtl.beginEncoder() orelse return error.MetalEncodeFailed;
@@ -1076,6 +1086,10 @@ pub const MatchaModel = struct {
         }
 
         enc.endAndWait();
+
+        sc.v_tr.syncToHost(mtl, 3 * 4);
+        sc.v_rot.syncToHost(mtl, 3 * 4);
+        if (nb > 0) sc.v_tor.syncToHost(mtl, nb * 4);
 
         const tr_s = sc.v_tr.sliceF32();
         const rot_s = sc.v_rot.sliceF32();
