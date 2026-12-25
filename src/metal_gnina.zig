@@ -312,46 +312,64 @@ const gnina_msl_source: [:0]const u8 =
 
 pub const GninaMetal = struct {
     mtl: *const metal_mod.MetalContext,
-    library: Id,
-    pso_grid: Id,
-    pso_avg_pool: Id,
-    pso_max_pool: Id,
-    pso_conv3: Id,
-    pso_conv1: Id,
-    pso_gmax: Id,
-    pso_heads: Id,
+    library: ?Id = null,
+    pso_grid: ?Id = null,
+    pso_avg_pool: ?Id = null,
+    pso_max_pool: ?Id = null,
+    pso_conv3: ?Id = null,
+    pso_conv1: ?Id = null,
+    pso_gmax: ?Id = null,
+    pso_heads: ?Id = null,
 
     // Shared scratch buffers (reused across all models and calls)
     grid_buf: metal_mod.GpuBuf, // [28 * 48^3]
     atoms_buf: metal_mod.GpuBuf, // dynamically grown
     ch_off_buf: metal_mod.GpuBuf, // [29] u32
-    d24_a: metal_mod.GpuBuf, // [96 * 24^3] (fits both default2018 32*24^3 and dense 96*24^3)
+    d24_a: metal_mod.GpuBuf, // [96 * 24^3]
     d24_b: metal_mod.GpuBuf, // [96 * 24^3]
     d12_a: metal_mod.GpuBuf, // [160 * 12^3]
     d12_b: metal_mod.GpuBuf, // [160 * 12^3]
     d6_a: metal_mod.GpuBuf, // [224 * 6^3]
     d6_b: metal_mod.GpuBuf, // [224 * 6^3]
     pooled: metal_mod.GpuBuf, // [224]
-    out_pair: metal_mod.GpuBuf, // [16 * 2] (up to 16 models in one CB)
+    out_pair: metal_mod.GpuBuf, // [16 * 2]
     atoms_cap: usize,
 
     pub fn init(mtl: *const metal_mod.MetalContext) ?GninaMetal {
         if (comptime !enabled) return null;
+        const init_atoms_cap: usize = 4096;
+        if (mtl.cuda_ctx != null) {
+            return .{
+                .mtl = mtl,
+                .grid_buf = mtl.allocDeviceOnly(28 * 48 * 48 * 48 * 4) orelse return null,
+                .atoms_buf = mtl.allocBuf(init_atoms_cap * 16) orelse return null,
+                .ch_off_buf = mtl.allocBuf(29 * 4) orelse return null,
+                .d24_a = mtl.allocDeviceOnly(96 * 24 * 24 * 24 * 4) orelse return null,
+                .d24_b = mtl.allocDeviceOnly(96 * 24 * 24 * 24 * 4) orelse return null,
+                .d12_a = mtl.allocDeviceOnly(160 * 12 * 12 * 12 * 4) orelse return null,
+                .d12_b = mtl.allocDeviceOnly(160 * 12 * 12 * 12 * 4) orelse return null,
+                .d6_a = mtl.allocDeviceOnly(224 * 6 * 6 * 6 * 4) orelse return null,
+                .d6_b = mtl.allocDeviceOnly(224 * 6 * 6 * 6 * 4) orelse return null,
+                .pooled = mtl.allocDeviceOnly(224 * 4) orelse return null,
+                .out_pair = mtl.allocBuf(16 * 2 * 4) orelse return null,
+                .atoms_cap = init_atoms_cap,
+            };
+        }
         const pool = metal_mod.MetalContext.withPoolPush();
         defer metal_mod.MetalContext.withPoolPop(pool);
 
         const lib = mtl.compileLibrary(gnina_msl_source) orelse return null;
-        const init_atoms_cap: usize = 4096;
+        const dev = mtl.device orelse return null;
         return .{
             .mtl = mtl,
             .library = lib,
-            .pso_grid = metal_mod.MetalContext.makePso(mtl.device, lib, "grid_splat") orelse return null,
-            .pso_avg_pool = metal_mod.MetalContext.makePso(mtl.device, lib, "avg_pool3d_2") orelse return null,
-            .pso_max_pool = metal_mod.MetalContext.makePso(mtl.device, lib, "max_pool3d_2") orelse return null,
-            .pso_conv3 = metal_mod.MetalContext.makePso(mtl.device, lib, "conv3d_k3_relu") orelse return null,
-            .pso_conv1 = metal_mod.MetalContext.makePso(mtl.device, lib, "conv3d_k1_relu") orelse return null,
-            .pso_gmax = metal_mod.MetalContext.makePso(mtl.device, lib, "global_max_pool3d") orelse return null,
-            .pso_heads = metal_mod.MetalContext.makePso(mtl.device, lib, "gnina_heads") orelse return null,
+            .pso_grid = metal_mod.MetalContext.makePso(dev, lib, "grid_splat") orelse return null,
+            .pso_avg_pool = metal_mod.MetalContext.makePso(dev, lib, "avg_pool3d_2") orelse return null,
+            .pso_max_pool = metal_mod.MetalContext.makePso(dev, lib, "max_pool3d_2") orelse return null,
+            .pso_conv3 = metal_mod.MetalContext.makePso(dev, lib, "conv3d_k3_relu") orelse return null,
+            .pso_conv1 = metal_mod.MetalContext.makePso(dev, lib, "conv3d_k1_relu") orelse return null,
+            .pso_gmax = metal_mod.MetalContext.makePso(dev, lib, "global_max_pool3d") orelse return null,
+            .pso_heads = metal_mod.MetalContext.makePso(dev, lib, "gnina_heads") orelse return null,
             .grid_buf = mtl.allocBuf(28 * 48 * 48 * 48 * 4) orelse return null,
             .atoms_buf = mtl.allocBuf(init_atoms_cap * 16) orelse return null,
             .ch_off_buf = mtl.allocBuf(29 * 4) orelse return null,
@@ -380,14 +398,14 @@ pub const GninaMetal = struct {
         self.ch_off_buf.deinit();
         self.atoms_buf.deinit();
         self.grid_buf.deinit();
-        metal_mod.release(self.pso_heads);
-        metal_mod.release(self.pso_gmax);
-        metal_mod.release(self.pso_conv1);
-        metal_mod.release(self.pso_conv3);
-        metal_mod.release(self.pso_max_pool);
-        metal_mod.release(self.pso_avg_pool);
-        metal_mod.release(self.pso_grid);
-        metal_mod.release(self.library);
+        if (self.pso_heads) |o| metal_mod.release(o);
+        if (self.pso_gmax) |o| metal_mod.release(o);
+        if (self.pso_conv1) |o| metal_mod.release(o);
+        if (self.pso_conv3) |o| metal_mod.release(o);
+        if (self.pso_max_pool) |o| metal_mod.release(o);
+        if (self.pso_avg_pool) |o| metal_mod.release(o);
+        if (self.pso_grid) |o| metal_mod.release(o);
+        if (self.library) |o| metal_mod.release(o);
         self.* = undefined;
     }
 
@@ -403,14 +421,22 @@ pub const GninaMetal = struct {
 
     pub fn encGridSplat(self: *const GninaMetal, enc: metal_mod.Encoder, ox: f32, oy: f32, oz: f32, res: f32, dim: u32, n_ch: u32) void {
         const Params = extern struct { ox: f32, oy: f32, oz: f32, res: f32, dim: u32, n_ch: u32 };
-        const p = Params{ .ox = ox, .oy = oy, .oz = oz, .res = res, .dim = dim, .n_ch = n_ch };
-        enc.setPso(self.pso_grid);
+        var p = Params{ .ox = ox, .oy = oy, .oz = oz, .res = res, .dim = dim, .n_ch = n_ch };
+        const d: usize = dim;
+        const total_z: usize = @as(usize, n_ch) * d;
+        if (enc.cuda) |cu| {
+            var p0 = self.atoms_buf.dev_ptr;
+            var p1 = self.ch_off_buf.dev_ptr;
+            var p2 = self.grid_buf.dev_ptr;
+            var args = [_]?*anyopaque{ &p0, &p1, &p2, &p };
+            cu.launch(cu.fn_grid_splat.?, (d + 15) / 16, (d + 3) / 4, total_z, 16, 4, 1, &args);
+            return;
+        }
+        enc.setPso(self.pso_grid.?);
         enc.setBuf(self.atoms_buf, 0, 0);
         enc.setBuf(self.ch_off_buf, 0, 1);
         enc.setBuf(self.grid_buf, 0, 2);
         enc.setBytes(&p, @sizeOf(Params), 3);
-        const d: usize = dim;
-        const total_z: usize = @as(usize, n_ch) * d;
         enc.dispatch(
             .{ .width = (d + 15) / 16, .height = (d + 3) / 4, .depth = total_z },
             .{ .width = 16, .height = 4, .depth = 1 },
@@ -419,14 +445,21 @@ pub const GninaMetal = struct {
 
     pub fn encPool(self: *const GninaMetal, enc: metal_mod.Encoder, is_max: bool, in: metal_mod.GpuBuf, out: metal_mod.GpuBuf, ch: u32, s: u32) void {
         const Params = extern struct { ch: u32, s: u32 };
-        const p = Params{ .ch = ch, .s = s };
+        var p = Params{ .ch = ch, .s = s };
         const os: usize = s / 2;
-        enc.setPso(if (is_max) self.pso_max_pool else self.pso_avg_pool);
+        const tx: usize = @min(os, 8);
+        const ty: usize = @min(os, 8);
+        if (enc.cuda) |cu| {
+            var p0 = in.dev_ptr;
+            var p1 = out.dev_ptr;
+            var args = [_]?*anyopaque{ &p0, &p1, &p };
+            cu.launch(if (is_max) cu.fn_max_pool.? else cu.fn_avg_pool.?, (os + tx - 1) / tx, (os + ty - 1) / ty, @as(usize, ch) * os, tx, ty, 1, &args);
+            return;
+        }
+        enc.setPso(if (is_max) self.pso_max_pool.? else self.pso_avg_pool.?);
         enc.setBuf(in, 0, 0);
         enc.setBuf(out, 0, 1);
         enc.setBytes(&p, @sizeOf(Params), 2);
-        const tx: usize = @min(os, 8);
-        const ty: usize = @min(os, 8);
         enc.dispatch(
             .{ .width = (os + tx - 1) / tx, .height = (os + ty - 1) / ty, .depth = @as(usize, ch) * os },
             .{ .width = tx, .height = ty, .depth = 1 },
@@ -448,14 +481,28 @@ pub const GninaMetal = struct {
         out_ch_off: u32,
     ) void {
         const Params = extern struct { in_ch: u32, out_ch: u32, s: u32, out_ch_off: u32, has_bn: u32 };
-        const p = Params{
+        var p = Params{
             .in_ch = in_ch,
             .out_ch = out_ch,
             .s = s,
             .out_ch_off = out_ch_off,
             .has_bn = if (bn_scale != null and bn_shift != null) 1 else 0,
         };
-        enc.setPso(self.pso_conv3);
+        const su: usize = s;
+        const tx: usize = if (su >= 24) 12 else 6;
+        const ty: usize = 6;
+        if (enc.cuda) |cu| {
+            var p0 = in.dev_ptr;
+            var p1 = weight.dev_ptr;
+            var p2 = bias.dev_ptr;
+            var p3 = if (bn_scale) |b| b.dev_ptr else cu.dummy_ptr;
+            var p4 = if (bn_shift) |b| b.dev_ptr else cu.dummy_ptr;
+            var p5 = out.dev_ptr;
+            var args = [_]?*anyopaque{ &p0, &p1, &p2, &p3, &p4, &p5, &p };
+            cu.launch(cu.fn_conv3.?, (su + tx - 1) / tx, (su + ty - 1) / ty, @as(usize, out_ch) * su, tx, ty, 1, &args);
+            return;
+        }
+        enc.setPso(self.pso_conv3.?);
         enc.setBuf(in, 0, 0);
         enc.setBuf(weight, 0, 1);
         enc.setBuf(bias, 0, 2);
@@ -463,9 +510,6 @@ pub const GninaMetal = struct {
         enc.setBuf(bn_shift orelse self.mtl.dummy_buf, 0, 4);
         enc.setBuf(out, 0, 5);
         enc.setBytes(&p, @sizeOf(Params), 6);
-        const su: usize = s;
-        const tx: usize = if (su >= 24) 12 else if (su >= 12) 6 else 6;
-        const ty: usize = if (su >= 24) 6 else 6;
         enc.dispatch(
             .{ .width = (su + tx - 1) / tx, .height = (su + ty - 1) / ty, .depth = @as(usize, out_ch) * su },
             .{ .width = tx, .height = ty, .depth = 1 },
@@ -485,14 +529,23 @@ pub const GninaMetal = struct {
         out_ch_off: u32,
     ) void {
         const Params = extern struct { in_ch: u32, out_ch: u32, s: u32, out_ch_off: u32, has_bn: u32 };
-        const p = Params{ .in_ch = in_ch, .out_ch = out_ch, .s = s, .out_ch_off = out_ch_off, .has_bn = 0 };
-        enc.setPso(self.pso_conv1);
+        var p = Params{ .in_ch = in_ch, .out_ch = out_ch, .s = s, .out_ch_off = out_ch_off, .has_bn = 0 };
+        const s3: usize = @as(usize, s) * s * s;
+        if (enc.cuda) |cu| {
+            var p0 = in.dev_ptr;
+            var p1 = weight.dev_ptr;
+            var p2 = bias.dev_ptr;
+            var p3 = out.dev_ptr;
+            var args = [_]?*anyopaque{ &p0, &p1, &p2, &p3, &p };
+            cu.launch(cu.fn_conv1.?, (s3 + 63) / 64, out_ch, 1, 64, 1, 1, &args);
+            return;
+        }
+        enc.setPso(self.pso_conv1.?);
         enc.setBuf(in, 0, 0);
         enc.setBuf(weight, 0, 1);
         enc.setBuf(bias, 0, 2);
         enc.setBuf(out, 0, 3);
         enc.setBytes(&p, @sizeOf(Params), 4);
-        const s3: usize = @as(usize, s) * s * s;
         enc.dispatch(
             .{ .width = (s3 + 63) / 64, .height = out_ch, .depth = 1 },
             .{ .width = 64, .height = 1, .depth = 1 },
@@ -501,8 +554,15 @@ pub const GninaMetal = struct {
 
     pub fn encGlobalMaxPool(self: *const GninaMetal, enc: metal_mod.Encoder, in: metal_mod.GpuBuf, out: metal_mod.GpuBuf, ch: u32, s: u32) void {
         const Params = extern struct { ch: u32, s: u32 };
-        const p = Params{ .ch = ch, .s = s };
-        enc.setPso(self.pso_gmax);
+        var p = Params{ .ch = ch, .s = s };
+        if (enc.cuda) |cu| {
+            var p0 = in.dev_ptr;
+            var p1 = out.dev_ptr;
+            var args = [_]?*anyopaque{ &p0, &p1, &p };
+            cu.launch(cu.fn_gmax.?, (@as(usize, ch) + 63) / 64, 1, 1, 64, 1, 1, &args);
+            return;
+        }
+        enc.setPso(self.pso_gmax.?);
         enc.setBuf(in, 0, 0);
         enc.setBuf(out, 0, 1);
         enc.setBytes(&p, @sizeOf(Params), 2);
@@ -521,8 +581,19 @@ pub const GninaMetal = struct {
         out_idx: u32,
     ) void {
         const Params = extern struct { in_dim: u32, out_idx: u32 };
-        const p = Params{ .in_dim = in_dim, .out_idx = out_idx };
-        enc.setPso(self.pso_heads);
+        var p = Params{ .in_dim = in_dim, .out_idx = out_idx };
+        if (enc.cuda) |cu| {
+            var p0 = x.dev_ptr;
+            var p1 = pose_w.dev_ptr;
+            var p2 = pose_b.dev_ptr;
+            var p3 = aff_w.dev_ptr;
+            var p4 = aff_b.dev_ptr;
+            var p5 = self.out_pair.dev_ptr;
+            var args = [_]?*anyopaque{ &p0, &p1, &p2, &p3, &p4, &p5, &p };
+            cu.launch(cu.fn_heads.?, 1, 1, 1, 256, 1, 1, &args);
+            return;
+        }
+        enc.setPso(self.pso_heads.?);
         enc.setBuf(x, 0, 0);
         enc.setBuf(pose_w, 0, 1);
         enc.setBuf(pose_b, 0, 2);

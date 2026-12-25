@@ -36,7 +36,7 @@ const usage =
     \\  --score-gnina             Also score poses with GNINA 3D CNN
     \\  --gnina-weights-dir PATH  Dir with GNINA .safetensors (default ~/.cache/zdock/gnina/safetensors)
     \\  --cnn NAME                GNINA model or 'default' 5-model ensemble (default: default)
-    \\  --gpu | --cpu             Select Apple Metal GPU (default auto) or CPU for GNINA
+    \\  --device auto|cuda|metal|cpu  Select compute backend (default: auto; --gpu/--cpu aliases)
     \\  --json PATH               Write summary/score breakdown as JSON
     \\
     \\Matcha options:
@@ -57,7 +57,7 @@ const usage =
     \\  --seed N                  RNG seed for --blind pose randomization (default 42)
     \\  --t FLOAT                 Timestep t for --forward-only (default 0.0)
     \\  --forward-only            Run a single forwardStep and exit (requires --stage 1|2|3)
-    \\  --gpu | --cpu             Select Apple Metal GPU (default auto) or SIMD CPU
+    \\  --device auto|cuda|metal|cpu  Select compute backend (default: auto; --gpu/--cpu aliases)
     \\  --refine-vina             Run exact local Vina BFGS refinement on Matcha output
     \\  --score-gnina             Score & rank output pose(s) with GNINA 3D CNN
     \\  --gnina-weights-dir PATH  Dir with GNINA .safetensors (default ~/.cache/zdock/gnina/safetensors)
@@ -69,14 +69,14 @@ const usage =
     \\  --weights PATH            ESM2-t12-35M safetensors path
     \\  --seq AA...               Protein amino acid sequence
     \\  -o, --out PATH            Output float32 .npy path [L, 480]
-    \\  --gpu | --cpu             Select Apple Metal GPU (default auto) or SIMD CPU
+    \\  --device auto|cuda|metal|cpu  Select compute backend (default: auto; --gpu/--cpu aliases)
     \\
     \\GNINA options:
     \\  -r, --receptor PATH       Receptor PDB file
     \\  -l, --ligand PATH         Ligand SDF file (with 3D coords)
     \\  --weights-dir PATH        Dir with GNINA .safetensors (default ~/.cache/zdock/gnina/safetensors)
     \\  --cnn NAME                Model name or 'default' 5-model ensemble (default: default)
-    \\  --gpu | --cpu             Select Apple Metal GPU (default auto) or SIMD CPU
+    \\  --device auto|cuda|metal|cpu  Select compute backend (default: auto; --gpu/--cpu aliases)
     \\  --dump-grid PATH          Dump computed [28, 48, 48, 48] float32 grid as .npy
     \\  --json PATH               Write CNNscore / CNNaffinity / CNNvariance as JSON
     \\
@@ -269,7 +269,7 @@ fn runVina(
     var score_only = false;
     var local_only = false;
     var score_gnina = false;
-    var use_gpu = zdock.metal_matcha.enabled;
+    var device_mode: zdock.metal_matcha.DeviceMode = .auto;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -322,10 +322,17 @@ fn runVina(
         } else if (std.mem.eql(u8, a, "--cnn")) {
             i += 1;
             cnn_name = if (i < args.len) args[i] else return error.MissingArg;
+        } else if (std.mem.eql(u8, a, "--device")) {
+            i += 1;
+            const dv = if (i < args.len) args[i] else return error.MissingArg;
+            device_mode = zdock.metal_matcha.DeviceMode.parse(dv) orelse {
+                try stderr.print("zdock: invalid --device '{s}' (expected auto|cuda|metal|cpu)\n", .{dv});
+                return 2;
+            };
         } else if (std.mem.eql(u8, a, "--gpu")) {
-            use_gpu = true;
+            device_mode = .auto;
         } else if (std.mem.eql(u8, a, "--cpu")) {
-            use_gpu = false;
+            device_mode = .cpu;
         } else if (std.mem.eql(u8, a, "--json")) {
             i += 1;
             json_path = if (i < args.len) args[i] else return error.MissingArg;
@@ -363,7 +370,7 @@ fn runVina(
     var tree = try zdock.torsion_tree.TorsionTree.build(allocator, &lig);
     defer tree.deinit();
 
-    var mtl_opt: ?zdock.metal_matcha.MetalContext = if (score_gnina and use_gpu) zdock.metal_matcha.MetalContext.init() else null;
+    var mtl_opt: ?zdock.metal_matcha.MetalContext = if (score_gnina and device_mode != .cpu) zdock.metal_matcha.MetalContext.initDevice(device_mode) else null;
     defer if (mtl_opt) |*m| m.deinit();
     const mtl_ptr: ?*const zdock.metal_matcha.MetalContext = if (mtl_opt) |*m| m else null;
 
@@ -520,7 +527,7 @@ fn runEsm2(
     var weights_arg: ?[]const u8 = null;
     var seq_arg: ?[]const u8 = null;
     var out_path: ?[]const u8 = null;
-    var use_gpu = zdock.metal_matcha.enabled;
+    var device_mode: zdock.metal_matcha.DeviceMode = .auto;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -534,10 +541,17 @@ fn runEsm2(
         } else if (std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--out")) {
             i += 1;
             out_path = if (i < args.len) args[i] else return error.MissingArg;
+        } else if (std.mem.eql(u8, a, "--device")) {
+            i += 1;
+            const dv = if (i < args.len) args[i] else return error.MissingArg;
+            device_mode = zdock.metal_matcha.DeviceMode.parse(dv) orelse {
+                try stderr.print("zdock: invalid --device '{s}' (expected auto|cuda|metal|cpu)\n", .{dv});
+                return 2;
+            };
         } else if (std.mem.eql(u8, a, "--gpu")) {
-            use_gpu = true;
+            device_mode = .auto;
         } else if (std.mem.eql(u8, a, "--cpu")) {
-            use_gpu = false;
+            device_mode = .cpu;
         } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
             try stdout.writeAll(usage);
             return 0;
@@ -554,10 +568,10 @@ fn runEsm2(
         return 2;
     };
 
-    var mtl_opt: ?zdock.metal_matcha.MetalContext = if (use_gpu) zdock.metal_matcha.MetalContext.init() else null;
+    var mtl_opt: ?zdock.metal_matcha.MetalContext = if (device_mode != .cpu) zdock.metal_matcha.MetalContext.initDevice(device_mode) else null;
     defer if (mtl_opt) |*m| m.deinit();
     const mtl_ptr: ?*const zdock.metal_matcha.MetalContext = if (mtl_opt) |*m| m else null;
-    const backend_name: []const u8 = if (mtl_ptr != null) "metal" else "cpu";
+    const backend_name: []const u8 = if (mtl_ptr) |m| m.backendName() else "cpu";
 
     var model = try zdock.esm2_t12.Esm2T12Model.load(allocator, wpath, mtl_ptr);
     defer model.deinit();
@@ -591,7 +605,7 @@ fn runGnina(
     var cnn_name: []const u8 = "default";
     var dump_grid_path: ?[]const u8 = null;
     var json_path: ?[]const u8 = null;
-    var use_gpu = zdock.metal_matcha.enabled;
+    var device_mode: zdock.metal_matcha.DeviceMode = .auto;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -608,10 +622,17 @@ fn runGnina(
         } else if (std.mem.eql(u8, a, "--cnn")) {
             i += 1;
             cnn_name = if (i < args.len) args[i] else return error.MissingArg;
+        } else if (std.mem.eql(u8, a, "--device")) {
+            i += 1;
+            const dv = if (i < args.len) args[i] else return error.MissingArg;
+            device_mode = zdock.metal_matcha.DeviceMode.parse(dv) orelse {
+                try stderr.print("zdock: invalid --device '{s}' (expected auto|cuda|metal|cpu)\n", .{dv});
+                return 2;
+            };
         } else if (std.mem.eql(u8, a, "--gpu")) {
-            use_gpu = true;
+            device_mode = .auto;
         } else if (std.mem.eql(u8, a, "--cpu")) {
-            use_gpu = false;
+            device_mode = .cpu;
         } else if (std.mem.eql(u8, a, "--dump-grid")) {
             i += 1;
             dump_grid_path = if (i < args.len) args[i] else return error.MissingArg;
@@ -645,13 +666,13 @@ fn runGnina(
     const lig_types = try zdock.vina_types.typeLigand(allocator, &lig);
     defer allocator.free(lig_types);
 
-    var mtl_opt: ?zdock.metal_matcha.MetalContext = if (use_gpu) zdock.metal_matcha.MetalContext.init() else null;
+    var mtl_opt: ?zdock.metal_matcha.MetalContext = if (device_mode != .cpu) zdock.metal_matcha.MetalContext.initDevice(device_mode) else null;
     defer if (mtl_opt) |*m| m.deinit();
     const mtl_ptr: ?*const zdock.metal_matcha.MetalContext = if (mtl_opt) |*m| m else null;
 
     var ens = try zdock.gnina.GninaEnsemble.loadWithMetal(allocator, wdir, cnn_name, mtl_ptr);
     defer ens.deinit();
-    const backend_name: []const u8 = if (ens.gpu != null) "metal" else "cpu";
+    const backend_name: []const u8 = if (ens.gpu != null) (if (mtl_ptr) |m| m.backendName() else "metal") else "cpu";
 
     var grid_ms: f64 = 0.0;
     var infer_ms: f64 = 0.0;
@@ -717,7 +738,7 @@ fn runMatcha(
     var seed: u64 = 42;
     var t_val: f32 = 0.0;
     var forward_only = false;
-    var use_gpu = zdock.metal_matcha.enabled;
+    var device_mode: zdock.metal_matcha.DeviceMode = .auto;
     var refine_vina = false;
     var score_gnina = false;
     var include_hetatm = false;
@@ -780,10 +801,17 @@ fn runMatcha(
             t_val = try std.fmt.parseFloat(f32, if (i < args.len) args[i] else return error.MissingArg);
         } else if (std.mem.eql(u8, a, "--forward-only")) {
             forward_only = true;
+        } else if (std.mem.eql(u8, a, "--device")) {
+            i += 1;
+            const dv = if (i < args.len) args[i] else return error.MissingArg;
+            device_mode = zdock.metal_matcha.DeviceMode.parse(dv) orelse {
+                try stderr.print("zdock: invalid --device '{s}' (expected auto|cuda|metal|cpu)\n", .{dv});
+                return 2;
+            };
         } else if (std.mem.eql(u8, a, "--gpu")) {
-            use_gpu = true;
+            device_mode = .auto;
         } else if (std.mem.eql(u8, a, "--cpu")) {
-            use_gpu = false;
+            device_mode = .cpu;
         } else if (std.mem.eql(u8, a, "--refine-vina")) {
             refine_vina = true;
         } else if (std.mem.eql(u8, a, "--score-gnina")) {
@@ -862,10 +890,10 @@ fn runMatcha(
     }
     if (have_ch) try chain_spans.append(allocator, .{ span_start, aa_chars.items.len });
 
-    var mtl_opt: ?zdock.metal_matcha.MetalContext = if (use_gpu) zdock.metal_matcha.MetalContext.init() else null;
+    var mtl_opt: ?zdock.metal_matcha.MetalContext = if (device_mode != .cpu) zdock.metal_matcha.MetalContext.initDevice(device_mode) else null;
     defer if (mtl_opt) |*m| m.deinit();
     const mtl_ptr: ?*const zdock.metal_matcha.MetalContext = if (mtl_opt) |*m| m else null;
-    const backend_name: []const u8 = if (mtl_ptr != null) "metal" else "cpu";
+    const backend_name: []const u8 = if (mtl_ptr) |m| m.backendName() else "cpu";
 
     var esm_owned: ?[]f32 = null;
     defer if (esm_owned) |e| allocator.free(e);

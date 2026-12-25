@@ -344,6 +344,7 @@ pub const Esm2T12Model = struct {
             const dst = xs[pos * HIDDEN_DIM ..][0..HIDDEN_DIM];
             for (0..HIDDEN_DIM) |c| dst[c] = src[c] * TOKEN_DROPOUT_SCALE;
         }
+        x_buf.syncToDevice(mtl, n * HIDDEN_DIM * 4);
 
         const enc = mtl.beginEncoder() orelse return null;
         for (&gw.layers) |*lay| {
@@ -364,6 +365,7 @@ pub const Esm2T12Model = struct {
         }
         mtl.encLnAffine(enc, x_buf, gw.final_ln_w, gw.final_ln_b, h_buf, n_u, c_u, 1e-5);
         enc.endAndWait();
+        h_buf.syncToHost(mtl, n * HIDDEN_DIM * 4);
 
         const out = try self.allocator.alloc(f32, l * HIDDEN_DIM);
         @memcpy(out, h_buf.sliceF32()[HIDDEN_DIM .. (l + 1) * HIDDEN_DIM]);

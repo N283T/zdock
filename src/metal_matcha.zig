@@ -10,8 +10,26 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const cuda_mod = @import("cuda_matcha.zig");
 
-pub const enabled = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
+pub const metal_enabled = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
+pub const cuda_enabled = cuda_mod.enabled;
+pub const enabled = metal_enabled or cuda_enabled;
+
+pub const DeviceMode = enum {
+    auto,
+    cuda,
+    metal,
+    cpu,
+
+    pub fn parse(s: []const u8) ?DeviceMode {
+        if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
+        if (std.ascii.eqlIgnoreCase(s, "cuda")) return .cuda;
+        if (std.ascii.eqlIgnoreCase(s, "metal")) return .metal;
+        if (std.ascii.eqlIgnoreCase(s, "cpu")) return .cpu;
+        return null;
+    }
+};
 
 const Id = *anyopaque;
 const Sel = *anyopaque;
@@ -29,7 +47,7 @@ var g_rt: ?Runtime = null;
 var g_rt_once: std.atomic.Value(u8) = .init(0);
 
 fn loadRt() ?*const Runtime {
-    if (comptime !enabled) return null;
+    if (comptime !metal_enabled) return null;
     switch (g_rt_once.load(.acquire)) {
         1 => return null,
         2 => return &g_rt.?,
@@ -80,7 +98,7 @@ inline fn cls(comptime name: [:0]const u8) ?Id {
     return g_rt.?.get_class(name.ptr);
 }
 pub inline fn release(obj: Id) void {
-    if (comptime !enabled) return;
+    if (comptime !metal_enabled) return;
     send(fn (Id, Sel) callconv(.c) void)(obj, sel("release"));
 }
 fn nsString(text: [*:0]const u8) ?Id {
@@ -95,27 +113,65 @@ pub const MTLSize = extern struct {
 };
 
 pub const GpuBuf = struct {
-    obj: Id,
-    ptr: [*]u8,
-    len: usize,
+    obj: ?Id = null,
+    dev_ptr: u64 = 0,
+    ptr: ?[*]u8 = null,
+    len: usize = 0,
+    is_cuda: bool = false,
+    owns_host: bool = false,
 
     pub fn deinit(self: GpuBuf) void {
-        if (comptime !enabled) return;
-        release(self.obj);
+        if (self.is_cuda) {
+            cuda_mod.CudaContext.freeDevice(self.dev_ptr);
+            if (self.owns_host) {
+                if (self.ptr) |p| {
+                    const aligned: [*]align(64) u8 = @alignCast(p);
+                    std.heap.smp_allocator.free(aligned[0..@max(self.len, 16)]);
+                }
+            }
+            return;
+        }
+        if (comptime !metal_enabled) return;
+        if (self.obj) |o| release(o);
     }
 
     pub fn sliceF32(self: GpuBuf) []f32 {
-        const p: [*]f32 = @ptrCast(@alignCast(self.ptr));
+        const p: [*]f32 = @ptrCast(@alignCast(self.ptr.?));
         return p[0 .. self.len / 4];
     }
 
     pub fn sliceU32(self: GpuBuf) []u32 {
-        const p: [*]u32 = @ptrCast(@alignCast(self.ptr));
+        const p: [*]u32 = @ptrCast(@alignCast(self.ptr.?));
         return p[0 .. self.len / 4];
     }
 
     pub fn sliceU8(self: GpuBuf) []u8 {
-        return self.ptr[0..self.len];
+        return self.ptr.?[0..self.len];
+    }
+
+    pub fn syncToDevice(self: GpuBuf, ctx: *const MetalContext, n_bytes: usize) void {
+        if (!self.is_cuda or n_bytes == 0) return;
+        if (ctx.cuda_ctx) |*c| {
+            const p = self.ptr orelse return;
+            c.uploadBytes(self.dev_ptr, p[0..@min(n_bytes, self.len)]);
+        }
+    }
+
+    pub fn syncToHost(self: GpuBuf, ctx: *const MetalContext, n_bytes: usize) void {
+        if (!self.is_cuda or n_bytes == 0) return;
+        if (ctx.cuda_ctx) |*c| {
+            const p = self.ptr orelse return;
+            c.downloadBytesSync(p[0..@min(n_bytes, self.len)], self.dev_ptr);
+        }
+    }
+
+    pub fn uploadSliceF32(self: GpuBuf, ctx: *const MetalContext, data: []const f32) void {
+        if (data.len == 0) return;
+        if (self.is_cuda) {
+            if (ctx.cuda_ctx) |*c| c.uploadBytes(self.dev_ptr, std.mem.sliceAsBytes(data));
+            return;
+        }
+        @memcpy(self.sliceF32()[0..data.len], data);
     }
 };
 
@@ -132,30 +188,40 @@ pub const GpuLinear = struct {
 };
 
 pub const Encoder = struct {
-    enc: Id,
-    cb: Id,
+    enc: ?Id = null,
+    cb: ?Id = null,
+    cuda: ?*const cuda_mod.CudaContext = null,
 
     pub inline fn setPso(self: Encoder, pso: Id) void {
-        send(fn (Id, Sel, Id) callconv(.c) void)(self.enc, sel("setComputePipelineState:"), pso);
+        if (comptime !metal_enabled) return;
+        send(fn (Id, Sel, Id) callconv(.c) void)(self.enc.?, sel("setComputePipelineState:"), pso);
     }
     pub inline fn setBuf(self: Encoder, buf: GpuBuf, offset: usize, idx: usize) void {
-        send(fn (Id, Sel, Id, usize, usize) callconv(.c) void)(self.enc, sel("setBuffer:offset:atIndex:"), buf.obj, offset, idx);
+        if (comptime !metal_enabled) return;
+        send(fn (Id, Sel, Id, usize, usize) callconv(.c) void)(self.enc.?, sel("setBuffer:offset:atIndex:"), buf.obj.?, offset, idx);
     }
     pub inline fn setBytes(self: Encoder, ptr: *const anyopaque, len: usize, idx: usize) void {
-        send(fn (Id, Sel, *const anyopaque, usize, usize) callconv(.c) void)(self.enc, sel("setBytes:length:atIndex:"), ptr, len, idx);
+        if (comptime !metal_enabled) return;
+        send(fn (Id, Sel, *const anyopaque, usize, usize) callconv(.c) void)(self.enc.?, sel("setBytes:length:atIndex:"), ptr, len, idx);
     }
     pub inline fn dispatch(self: Encoder, grid_tg: MTLSize, tg_size: MTLSize) void {
+        if (comptime !metal_enabled) return;
         send(fn (Id, Sel, MTLSize, MTLSize) callconv(.c) void)(
-            self.enc,
+            self.enc.?,
             sel("dispatchThreadgroups:threadsPerThreadgroup:"),
             grid_tg,
             tg_size,
         );
     }
     pub fn endAndWait(self: Encoder) void {
-        send(fn (Id, Sel) callconv(.c) void)(self.enc, sel("endEncoding"));
-        send(fn (Id, Sel) callconv(.c) void)(self.cb, sel("commit"));
-        send(fn (Id, Sel) callconv(.c) void)(self.cb, sel("waitUntilCompleted"));
+        if (self.cuda) |c| {
+            c.sync();
+            return;
+        }
+        if (comptime !metal_enabled) return;
+        send(fn (Id, Sel) callconv(.c) void)(self.enc.?, sel("endEncoding"));
+        send(fn (Id, Sel) callconv(.c) void)(self.cb.?, sel("commit"));
+        send(fn (Id, Sel) callconv(.c) void)(self.cb.?, sel("waitUntilCompleted"));
     }
 };
 
@@ -807,29 +873,43 @@ const msl_source: [:0]const u8 =
 ;
 
 pub const MetalContext = struct {
-    device: Id,
-    queue: Id,
-    library: Id,
-    pso_gemm_sg: Id,
-    pso_gemm_small: Id,
-    pso_attn: Id,
-    pso_attn_d40: Id,
-    pso_attn_d24: Id,
-    pso_timestep: Id,
-    pso_add: Id,
-    pso_zero: Id,
-    pso_gate_add: Id,
-    pso_ln_mod: Id,
-    pso_ln_aff: Id,
-    pso_concat: Id,
-    pso_dist_feat: Id,
-    pso_dist_scatter: Id,
-    pso_tor_pool: Id,
-    pso_rope: Id,
-    dummy_buf: GpuBuf,
+    device: ?Id = null,
+    queue: ?Id = null,
+    library: ?Id = null,
+    pso_gemm_sg: ?Id = null,
+    pso_gemm_small: ?Id = null,
+    pso_attn: ?Id = null,
+    pso_attn_d40: ?Id = null,
+    pso_attn_d24: ?Id = null,
+    pso_timestep: ?Id = null,
+    pso_add: ?Id = null,
+    pso_zero: ?Id = null,
+    pso_gate_add: ?Id = null,
+    pso_ln_mod: ?Id = null,
+    pso_ln_aff: ?Id = null,
+    pso_concat: ?Id = null,
+    pso_dist_feat: ?Id = null,
+    pso_dist_scatter: ?Id = null,
+    pso_tor_pool: ?Id = null,
+    pso_rope: ?Id = null,
+    dummy_buf: GpuBuf = .{},
+    cuda_ctx: ?cuda_mod.CudaContext = null,
 
     pub fn init() ?MetalContext {
-        if (comptime !enabled) return null;
+        return initDevice(.auto);
+    }
+
+    pub fn initDevice(mode: DeviceMode) ?MetalContext {
+        if (mode == .cpu) return null;
+        if (mode == .cuda or (mode == .auto and !metal_enabled and cuda_enabled)) {
+            if (comptime !cuda_enabled) return null;
+            const c = cuda_mod.CudaContext.init() orelse return null;
+            return .{
+                .cuda_ctx = c,
+                .dummy_buf = .{ .dev_ptr = c.dummy_ptr, .len = 16, .is_cuda = true, .owns_host = false },
+            };
+        }
+        if (comptime !metal_enabled) return null;
         if (loadRt() == null) {
             std.debug.print("metal_matcha: failed to load ObjC/Metal runtime\n", .{});
             return null;
@@ -897,12 +977,17 @@ pub const MetalContext = struct {
         };
     }
 
+    pub fn backendName(self: *const MetalContext) []const u8 {
+        return if (self.cuda_ctx != null) "cuda" else "metal";
+    }
+
     pub fn compileLibrary(self: *const MetalContext, src: [:0]const u8) ?Id {
-        if (comptime !enabled) return null;
+        if (comptime !metal_enabled) return null;
+        const dev = self.device orelse return null;
         const src_ns = nsString(src.ptr) orelse return null;
         var err: ?Id = null;
         const lib = send(fn (Id, Sel, Id, ?Id, *?Id) callconv(.c) ?Id)(
-            self.device,
+            dev,
             sel("newLibraryWithSource:options:error:"),
             src_ns,
             null,
@@ -921,6 +1006,7 @@ pub const MetalContext = struct {
     }
 
     pub fn makePso(dev: Id, lib: Id, name: [*:0]const u8) ?Id {
+        if (comptime !metal_enabled) return null;
         const fn_obj = send(fn (Id, Sel, Id) callconv(.c) ?Id)(lib, sel("newFunctionWithName:"), nsString(name).?) orelse {
             std.debug.print("metal_matcha: missing kernel {s}\n", .{std.mem.span(name)});
             return null;
@@ -941,39 +1027,66 @@ pub const MetalContext = struct {
     }
 
     pub fn deinit(self: *MetalContext) void {
-        if (comptime !enabled) return;
+        if (self.cuda_ctx) |*c| {
+            c.deinit();
+            self.* = undefined;
+            return;
+        }
+        if (comptime !metal_enabled) return;
         self.dummy_buf.deinit();
-        release(self.pso_rope);
-        release(self.pso_tor_pool);
-        release(self.pso_dist_scatter);
-        release(self.pso_dist_feat);
-        release(self.pso_concat);
-        release(self.pso_ln_aff);
-        release(self.pso_ln_mod);
-        release(self.pso_gate_add);
-        release(self.pso_zero);
-        release(self.pso_add);
-        release(self.pso_timestep);
-        release(self.pso_attn_d24);
-        release(self.pso_attn_d40);
-        release(self.pso_attn);
-        release(self.pso_gemm_small);
-        release(self.pso_gemm_sg);
-        release(self.library);
-        release(self.queue);
-        release(self.device);
+        if (self.pso_rope) |o| release(o);
+        if (self.pso_tor_pool) |o| release(o);
+        if (self.pso_dist_scatter) |o| release(o);
+        if (self.pso_dist_feat) |o| release(o);
+        if (self.pso_concat) |o| release(o);
+        if (self.pso_ln_aff) |o| release(o);
+        if (self.pso_ln_mod) |o| release(o);
+        if (self.pso_gate_add) |o| release(o);
+        if (self.pso_zero) |o| release(o);
+        if (self.pso_add) |o| release(o);
+        if (self.pso_timestep) |o| release(o);
+        if (self.pso_attn_d24) |o| release(o);
+        if (self.pso_attn_d40) |o| release(o);
+        if (self.pso_attn) |o| release(o);
+        if (self.pso_gemm_small) |o| release(o);
+        if (self.pso_gemm_sg) |o| release(o);
+        if (self.library) |o| release(o);
+        if (self.queue) |o| release(o);
+        if (self.device) |o| release(o);
         self.* = undefined;
     }
 
+    pub fn allocDeviceOnly(self: *const MetalContext, bytes: usize) ?GpuBuf {
+        if (self.cuda_ctx) |*c| {
+            const dptr = c.allocDevice(bytes) orelse return null;
+            return .{ .dev_ptr = dptr, .ptr = null, .len = bytes, .is_cuda = true, .owns_host = false };
+        }
+        return self.allocBuf(bytes);
+    }
+
     pub fn allocBuf(self: *const MetalContext, bytes: usize) ?GpuBuf {
-        if (comptime !enabled) return null;
+        if (self.cuda_ctx) |*c| {
+            const len = @max(bytes, 16);
+            const dptr = c.allocDevice(len) orelse return null;
+            const host = std.heap.smp_allocator.alignedAlloc(u8, .@"64", len) catch {
+                cuda_mod.CudaContext.freeDevice(dptr);
+                return null;
+            };
+            return .{ .dev_ptr = dptr, .ptr = host.ptr, .len = bytes, .is_cuda = true, .owns_host = true };
+        }
+        if (comptime !metal_enabled) return null;
         const len = @max(bytes, 16);
-        const obj = send(fn (Id, Sel, usize, usize) callconv(.c) ?Id)(self.device, sel("newBufferWithLength:options:"), len, 0) orelse return null;
+        const obj = send(fn (Id, Sel, usize, usize) callconv(.c) ?Id)(self.device.?, sel("newBufferWithLength:options:"), len, 0) orelse return null;
         const ptr: [*]u8 = @ptrCast(send(fn (Id, Sel) callconv(.c) *anyopaque)(obj, sel("contents")));
         return .{ .obj = obj, .ptr = ptr, .len = bytes };
     }
 
     pub fn uploadF32(self: *const MetalContext, data: []const f32) ?GpuBuf {
+        if (self.cuda_ctx) |*c| {
+            const dptr = c.allocDevice(data.len * 4) orelse return null;
+            if (data.len > 0) c.uploadBytes(dptr, std.mem.sliceAsBytes(data));
+            return .{ .dev_ptr = dptr, .ptr = null, .len = data.len * 4, .is_cuda = true, .owns_host = false };
+        }
         const buf = self.allocBuf(data.len * 4) orelse return null;
         if (data.len > 0) @memcpy(buf.sliceF32()[0..data.len], data);
         return buf;
@@ -994,20 +1107,25 @@ pub const MetalContext = struct {
     }
 
     pub fn beginEncoder(self: *const MetalContext) ?Encoder {
-        if (comptime !enabled) return null;
-        const cb = send(fn (Id, Sel) callconv(.c) ?Id)(self.queue, sel("commandBuffer")) orelse return null;
+        if (self.cuda_ctx) |*c| {
+            c.makeCurrent();
+            return .{ .cuda = c };
+        }
+        if (comptime !metal_enabled) return null;
+        const cb = send(fn (Id, Sel) callconv(.c) ?Id)(self.queue.?, sel("commandBuffer")) orelse return null;
         const enc = send(fn (Id, Sel) callconv(.c) ?Id)(cb, sel("computeCommandEncoder")) orelse return null;
         return .{ .enc = enc, .cb = cb };
     }
 
     pub fn withPoolPush() ?*anyopaque {
-        if (comptime !enabled) return null;
+        if (comptime !metal_enabled) return null;
+        if (g_rt_once.load(.acquire) != 2) return null;
         return g_rt.?.pool_push();
     }
 
     pub fn withPoolPop(pool: ?*anyopaque) void {
-        if (comptime !enabled) return;
-        g_rt.?.pool_pop(pool);
+        if (comptime !metal_enabled) return;
+        if (pool != null and g_rt_once.load(.acquire) == 2) g_rt.?.pool_pop(pool);
     }
 
     // --- Encoded ops (zero sync, tensors stay resident on GPU) ---
@@ -1019,7 +1137,7 @@ pub const MetalContext = struct {
         lin: GpuLinear,
         c: GpuBuf,
         m: u32,
-        act: u32, // 0=none, 1=silu, 2=gelu_exact, 3=gelu_tanh
+        act: u32,
     ) void {
         self.encGemmOff(enc, a, 0, lin, c, 0, m, act);
     }
@@ -1036,6 +1154,19 @@ pub const MetalContext = struct {
         act: u32,
     ) void {
         if (m == 0) return;
+        if (enc.cuda) |cu| {
+            cu.launchGemm(
+                a.dev_ptr + a_off,
+                lin.weight.dev_ptr,
+                if (lin.bias) |b| b.dev_ptr else null,
+                c.dev_ptr + c_off,
+                m,
+                lin.out_dim,
+                lin.in_dim,
+                act,
+            );
+            return;
+        }
         const Params = extern struct { m: u32, n: u32, k: u32, has_bias: u32, act: u32 };
         const p = Params{
             .m = m,
@@ -1046,7 +1177,7 @@ pub const MetalContext = struct {
         };
         const bias_buf = if (lin.bias) |b| b else self.dummy_buf;
         if (m <= 8) {
-            enc.setPso(self.pso_gemm_small);
+            enc.setPso(self.pso_gemm_small.?);
             enc.setBuf(a, a_off, 0);
             enc.setBuf(lin.weight, 0, 1);
             enc.setBuf(bias_buf, 0, 2);
@@ -1058,7 +1189,7 @@ pub const MetalContext = struct {
                 .{ .width = tx, .height = 1, .depth = 1 },
             );
         } else {
-            enc.setPso(self.pso_gemm_sg);
+            enc.setPso(self.pso_gemm_sg.?);
             enc.setBuf(a, a_off, 0);
             enc.setBuf(lin.weight, 0, 1);
             enc.setBuf(bias_buf, 0, 2);
@@ -1086,7 +1217,7 @@ pub const MetalContext = struct {
     ) void {
         if (seq_len == 0) return;
         const Params = extern struct { l: u32, h: u32, d: u32, has_bias: u32, update_bias: u32, scale: f32 };
-        const p = Params{
+        var p = Params{
             .l = seq_len,
             .h = num_heads,
             .d = head_dim,
@@ -1094,7 +1225,18 @@ pub const MetalContext = struct {
             .update_bias = if (pair_bias != null and update_bias) 1 else 0,
             .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
         };
-        const attn_pso = if (head_dim == 40) self.pso_attn_d40 else if (head_dim == 24) self.pso_attn_d24 else self.pso_attn;
+        if (enc.cuda) |cu| {
+            var pq = q.dev_ptr;
+            var pk = k.dev_ptr;
+            var pv = v.dev_ptr;
+            var ppb = if (pair_bias) |pb| pb.dev_ptr else cu.dummy_ptr;
+            var po = out.dev_ptr;
+            var args = [_]?*anyopaque{ &pq, &pk, &pv, &ppb, &po, &p };
+            const func = if (head_dim == 40) cu.fn_attn_d40.? else if (head_dim == 24) cu.fn_attn_d24.? else cu.fn_attn.?;
+            cu.launch(func, seq_len, num_heads, 1, 32, 1, 1, &args);
+            return;
+        }
+        const attn_pso = if (head_dim == 40) self.pso_attn_d40.? else if (head_dim == 24) self.pso_attn_d24.? else self.pso_attn.?;
         enc.setPso(attn_pso);
         enc.setBuf(q, 0, 0);
         enc.setBuf(k, 0, 1);
@@ -1109,7 +1251,14 @@ pub const MetalContext = struct {
     }
 
     pub fn encTimestepFreq(self: *const MetalContext, enc: Encoder, out: GpuBuf, t: f32) void {
-        enc.setPso(self.pso_timestep);
+        if (enc.cuda) |cu| {
+            var po = out.dev_ptr;
+            var tv = t;
+            var args = [_]?*anyopaque{ &po, &tv };
+            cu.launch(cu.fn_timestep.?, 1, 1, 1, 128, 1, 1, &args);
+            return;
+        }
+        enc.setPso(self.pso_timestep.?);
         enc.setBuf(out, 0, 0);
         enc.setBytes(&t, @sizeOf(f32), 1);
         enc.dispatch(.{ .width = 1, .height = 1, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
@@ -1117,7 +1266,15 @@ pub const MetalContext = struct {
 
     pub fn encAdd(self: *const MetalContext, enc: Encoder, dst: GpuBuf, src: GpuBuf, n: u32) void {
         if (n == 0) return;
-        enc.setPso(self.pso_add);
+        if (enc.cuda) |cu| {
+            var pd = dst.dev_ptr;
+            var ps = src.dev_ptr;
+            var nv = n;
+            var args = [_]?*anyopaque{ &pd, &ps, &nv };
+            cu.launch(cu.fn_add.?, (@as(usize, n) + 255) / 256, 1, 1, 256, 1, 1, &args);
+            return;
+        }
+        enc.setPso(self.pso_add.?);
         enc.setBuf(dst, 0, 0);
         enc.setBuf(src, 0, 1);
         enc.setBytes(&n, @sizeOf(u32), 2);
@@ -1126,7 +1283,14 @@ pub const MetalContext = struct {
 
     pub fn encZero(self: *const MetalContext, enc: Encoder, dst: GpuBuf, n: u32) void {
         if (n == 0) return;
-        enc.setPso(self.pso_zero);
+        if (enc.cuda) |cu| {
+            var pd = dst.dev_ptr;
+            var nv = n;
+            var args = [_]?*anyopaque{ &pd, &nv };
+            cu.launch(cu.fn_zero.?, (@as(usize, n) + 255) / 256, 1, 1, 256, 1, 1, &args);
+            return;
+        }
+        enc.setPso(self.pso_zero.?);
         enc.setBuf(dst, 0, 0);
         enc.setBytes(&n, @sizeOf(u32), 1);
         enc.dispatch(.{ .width = (@as(usize, n) + 255) / 256, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
@@ -1134,8 +1298,16 @@ pub const MetalContext = struct {
 
     pub fn encGateAdd(self: *const MetalContext, enc: Encoder, seq: GpuBuf, tmp: GpuBuf, mod_all: GpuBuf, l: u32, d: u32, mod_off: u32) void {
         const Params = extern struct { l: u32, d: u32, mod_off: u32 };
-        const p = Params{ .l = l, .d = d, .mod_off = mod_off };
-        enc.setPso(self.pso_gate_add);
+        var p = Params{ .l = l, .d = d, .mod_off = mod_off };
+        if (enc.cuda) |cu| {
+            var ps = seq.dev_ptr;
+            var pt = tmp.dev_ptr;
+            var pm = mod_all.dev_ptr;
+            var args = [_]?*anyopaque{ &ps, &pt, &pm, &p };
+            cu.launch(cu.fn_gate_add.?, (@as(usize, d) + 63) / 64, (@as(usize, l) + 3) / 4, 1, 64, 4, 1, &args);
+            return;
+        }
+        enc.setPso(self.pso_gate_add.?);
         enc.setBuf(seq, 0, 0);
         enc.setBuf(tmp, 0, 1);
         enc.setBuf(mod_all, 0, 2);
@@ -1159,8 +1331,16 @@ pub const MetalContext = struct {
         eps: f32,
     ) void {
         const Params = extern struct { l: u32, d: u32, shift_off: u32, scale_off: u32, eps: f32 };
-        const p = Params{ .l = l, .d = d, .shift_off = shift_off, .scale_off = scale_off, .eps = eps };
-        enc.setPso(self.pso_ln_mod);
+        var p = Params{ .l = l, .d = d, .shift_off = shift_off, .scale_off = scale_off, .eps = eps };
+        if (enc.cuda) |cu| {
+            var px = x.dev_ptr;
+            var pm = mod_all.dev_ptr;
+            var po = out.dev_ptr;
+            var args = [_]?*anyopaque{ &px, &pm, &po, &p };
+            cu.launch(cu.fn_ln_mod.?, l, 1, 1, 64, 1, 1, &args);
+            return;
+        }
+        enc.setPso(self.pso_ln_mod.?);
         enc.setBuf(x, 0, 0);
         enc.setBuf(mod_all, 0, 1);
         enc.setBuf(out, 0, 2);
@@ -1180,8 +1360,17 @@ pub const MetalContext = struct {
         eps: f32,
     ) void {
         const Params = extern struct { l: u32, d: u32, eps: f32 };
-        const p = Params{ .l = l, .d = d, .eps = eps };
-        enc.setPso(self.pso_ln_aff);
+        var p = Params{ .l = l, .d = d, .eps = eps };
+        if (enc.cuda) |cu| {
+            var px = x.dev_ptr;
+            var pw = w.dev_ptr;
+            var pb = b.dev_ptr;
+            var po = out.dev_ptr;
+            var args = [_]?*anyopaque{ &px, &pw, &pb, &po, &p };
+            cu.launch(cu.fn_ln_aff.?, l, 1, 1, 64, 1, 1, &args);
+            return;
+        }
+        enc.setPso(self.pso_ln_aff.?);
         enc.setBuf(x, 0, 0);
         enc.setBuf(w, 0, 1);
         enc.setBuf(b, 0, 2);
@@ -1192,9 +1381,17 @@ pub const MetalContext = struct {
 
     pub fn encConcatSeq(self: *const MetalContext, enc: Encoder, lig_seq: GpuBuf, prot_seq: GpuBuf, seq: GpuBuf, n_lig_cls: u32, n_prot: u32, d: u32) void {
         const Params = extern struct { n_lig_cls: u32, n_prot: u32, d: u32 };
-        const p = Params{ .n_lig_cls = n_lig_cls, .n_prot = n_prot, .d = d };
+        var p = Params{ .n_lig_cls = n_lig_cls, .n_prot = n_prot, .d = d };
         const total = (n_lig_cls + n_prot) * d;
-        enc.setPso(self.pso_concat);
+        if (enc.cuda) |cu| {
+            var pl = lig_seq.dev_ptr;
+            var pp = prot_seq.dev_ptr;
+            var ps = seq.dev_ptr;
+            var args = [_]?*anyopaque{ &pl, &pp, &ps, &p };
+            cu.launch(cu.fn_concat.?, (@as(usize, total) + 255) / 256, 1, 1, 256, 1, 1, &args);
+            return;
+        }
+        enc.setPso(self.pso_concat.?);
         enc.setBuf(lig_seq, 0, 0);
         enc.setBuf(prot_seq, 0, 1);
         enc.setBuf(seq, 0, 2);
@@ -1220,9 +1417,23 @@ pub const MetalContext = struct {
         has_prot: bool,
     ) void {
         const Params = extern struct { l_lig: u32, l_prot: u32, num_types: u32, has_prot: u32 };
-        const p = Params{ .l_lig = l_lig, .l_prot = l_prot, .num_types = num_types, .has_prot = if (has_prot) 1 else 0 };
+        var p = Params{ .l_lig = l_lig, .l_prot = l_prot, .num_types = num_types, .has_prot = if (has_prot) 1 else 0 };
         const n_pairs = l_lig * l_lig + (if (has_prot) l_prot * l_lig else 0);
-        enc.setPso(self.pso_dist_feat);
+        if (enc.cuda) |cu| {
+            var p0 = pos.dev_ptr;
+            var p1 = node_types.dev_ptr;
+            var p2 = means.dev_ptr;
+            var p3 = stds.dev_ptr;
+            var p4 = mul.dev_ptr;
+            var p5 = bias.dev_ptr;
+            var p6 = g_in.dev_ptr;
+            var p7 = dlm_in.dev_ptr;
+            var p8 = dlm_neg.dev_ptr;
+            var args = [_]?*anyopaque{ &p0, &p1, &p2, &p3, &p4, &p5, &p6, &p7, &p8, &p };
+            cu.launch(cu.fn_dist_feat.?, (@as(usize, n_pairs) + 63) / 64, 1, 1, 64, 1, 1, &args);
+            return;
+        }
+        enc.setPso(self.pso_dist_feat.?);
         enc.setBuf(pos, 0, 0);
         enc.setBuf(node_types, 0, 1);
         enc.setBuf(means, 0, 2);
@@ -1249,9 +1460,18 @@ pub const MetalContext = struct {
         has_prot: bool,
     ) void {
         const Params = extern struct { l_lig: u32, l_prot: u32, num_types: u32, has_prot: u32 };
-        const p = Params{ .l_lig = l_lig, .l_prot = l_prot, .num_types = num_types, .has_prot = if (has_prot) 1 else 0 };
+        var p = Params{ .l_lig = l_lig, .l_prot = l_prot, .num_types = num_types, .has_prot = if (has_prot) 1 else 0 };
         const n_pairs = l_lig * l_lig + (if (has_prot) l_prot * l_lig else 0);
-        enc.setPso(self.pso_dist_scatter);
+        if (enc.cuda) |cu| {
+            var p0 = edge_h.dev_ptr;
+            var p1 = vec_h.dev_ptr;
+            var p2 = vec_neg_h.dev_ptr;
+            var p3 = out_pair.dev_ptr;
+            var args = [_]?*anyopaque{ &p0, &p1, &p2, &p3, &p };
+            cu.launch(cu.fn_dist_scatter.?, (@as(usize, n_pairs) + 63) / 64, 1, 1, 64, 1, 1, &args);
+            return;
+        }
+        enc.setPso(self.pso_dist_scatter.?);
         enc.setBuf(edge_h, 0, 0);
         enc.setBuf(vec_h, 0, 1);
         enc.setBuf(vec_neg_h, 0, 2);
@@ -1262,8 +1482,16 @@ pub const MetalContext = struct {
 
     pub fn encTorPoolAdd(self: *const MetalContext, enc: Encoder, tor_in: GpuBuf, seq: GpuBuf, mask_rot: GpuBuf, nb: u32, n_lig: u32, d: u32) void {
         const Params = extern struct { nb: u32, n_lig: u32, d: u32 };
-        const p = Params{ .nb = nb, .n_lig = n_lig, .d = d };
-        enc.setPso(self.pso_tor_pool);
+        var p = Params{ .nb = nb, .n_lig = n_lig, .d = d };
+        if (enc.cuda) |cu| {
+            var p0 = tor_in.dev_ptr;
+            var p1 = seq.dev_ptr;
+            var p2 = mask_rot.dev_ptr;
+            var args = [_]?*anyopaque{ &p0, &p1, &p2, &p };
+            cu.launch(cu.fn_tor_pool.?, (@as(usize, d) + 63) / 64, nb, 1, 64, 1, 1, &args);
+            return;
+        }
+        enc.setPso(self.pso_tor_pool.?);
         enc.setBuf(tor_in, 0, 0);
         enc.setBuf(seq, 0, 1);
         enc.setBuf(mask_rot, 0, 2);
@@ -1273,10 +1501,17 @@ pub const MetalContext = struct {
 
     pub fn encRope1D(self: *const MetalContext, enc: Encoder, vec: GpuBuf, inv_freq: GpuBuf, l: u32, h: u32, d: u32) void {
         const Params = extern struct { l: u32, h: u32, d: u32 };
-        const p = Params{ .l = l, .h = h, .d = d };
+        var p = Params{ .l = l, .h = h, .d = d };
         const half_d: usize = d / 2;
         const tx: usize = @min(half_d, 32);
-        enc.setPso(self.pso_rope);
+        if (enc.cuda) |cu| {
+            var p0 = vec.dev_ptr;
+            var p1 = inv_freq.dev_ptr;
+            var args = [_]?*anyopaque{ &p0, &p1, &p };
+            cu.launch(cu.fn_rope.?, (half_d + tx - 1) / tx, h, l, tx, 1, 1, &args);
+            return;
+        }
+        enc.setPso(self.pso_rope.?);
         enc.setBuf(vec, 0, 0);
         enc.setBuf(inv_freq, 0, 1);
         enc.setBytes(&p, @sizeOf(Params), 2);
